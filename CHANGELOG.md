@@ -4,6 +4,29 @@ All notable changes to **Animus** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-05 — Multi-user, workspaces and directory integration
+
+- Multi-user hub: tenants, users, instances, areas and workspaces with
+  mandatory access-scope filtering on search, pull, recent and WebSocket
+  query paths. A user never sees another user's memories.
+- One SQLite + FTS database per instance, routed by `/i/<instance_id>/`
+  prefix or `X-Animus-Instance` header; per-instance peer secrets.
+- Workspace sharing by link (reference, no content duplication) with
+  dedup by `memory.id`; links can be transferred, mirrored and revoked
+  (revocation cuts access immediately).
+- Entra ID (Microsoft) OIDC login for the admin panel (PKCE auth code
+  and device-code flows) with Graph group sync; LDAP connectors for
+  OpenLDAP, FreeIPA, SSSD+AD and Samba AD.
+- MCP `animus_search` accepts `workspace_id` and forwards the peer's
+  instance scope to the hub.
+- Fixed #13: unknown Node ID now returns 404 with the provisioned list
+  (was 409); missing Node ID returns 400 with the list.
+- Fixed #14: desktop installer only takes folder ownership when
+  elevated; otherwise it tightens the ACL and explains how to re-run
+  as administrator instead of aborting the install.
+- Legacy single-user databases are adopted on hub startup: existing
+  memories become real workspaces of the default private area.
+
 ## [0.9.3] - 2026-11-10
 
 - Verify existing Windows ownership and update only the recovery DACL.

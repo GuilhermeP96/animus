@@ -79,6 +79,10 @@ class AnimusMCPServer:
                         "type": "string",
                         "description": "Filter by workspace/project name",
                     },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Filter by workspace ID (multi-user scope); narrows results to one workspace the caller may read",
+                    },
                     "limit": {
                         "type": "integer",
                         "description": "Maximum results (default: 10)",
@@ -623,7 +627,9 @@ class AnimusMCPServer:
         try:
             workspace = args.get('workspace') or ''
             search_args = {'workspace': workspace, 'mem_type': args.get('type') or '',
-                           'limit': 20, 'strict': True}
+                           'limit': 20, 'strict': True,
+                           'instance_id': self.config.instance_id,
+                           'workspace_id': args.get('workspace_id') or None}
             rows = asyncio.run(peer.remote_search(query, **search_args))
             memories, _ = SyncProtocol.memories_from_push({'memories': rows})
             # Query-time cache is not a complete hub replica. Do not re-upload
@@ -660,6 +666,7 @@ class AnimusMCPServer:
             query,
             mem_type=args.get("type"),
             workspace=args.get("workspace"),
+            workspace_id=args.get("workspace_id"),
             limit=args.get("limit", 10),
         )
         workspace_fallback = False
@@ -668,6 +675,7 @@ class AnimusMCPServer:
             results = self.engine.search(
                 query,
                 mem_type=args.get("type"),
+                workspace_id=args.get("workspace_id"),
                 limit=args.get("limit", 10),
             )
             workspace_fallback = bool(results)

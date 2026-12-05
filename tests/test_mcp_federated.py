@@ -27,7 +27,7 @@ def test_remote_search_caches_only_relevant_results_without_echo(server):
         output=server._tool_search({'query':'unique_remote_architecture','workspace':'animus','remote':True,'limit':2})
     assert 'Remote architecture' in output and 'Hub retrieval: queried' in output
     assert server.engine.get_memory(memory.id)['synced']==1
-    assert call.call_args.kwargs=={'workspace':'animus','mem_type':'','limit':20,'strict':True}
+    assert call.call_args.kwargs=={'workspace':'animus','mem_type':'','limit':20,'strict':True,'instance_id':'default','workspace_id':None}
 
 
 def test_scoped_hub_miss_retries_once_without_workspace(server):
