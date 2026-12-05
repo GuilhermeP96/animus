@@ -19,7 +19,7 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Animus")]
 [assembly: System.Reflection.AssemblyProduct("Animus Peer Desktop")]
 [assembly: System.Reflection.AssemblyCompany("Guilherme Pinheiro / Datano")]
-[assembly: System.Reflection.AssemblyVersion("0.9.5.3")]
+[assembly: System.Reflection.AssemblyVersion("0.10.1.0")]
 
 namespace AnimusDesktop {
     // Keep native captions aligned with each form, without changing Windows settings.
@@ -94,6 +94,7 @@ namespace AnimusDesktop {
             if (state=="connected") return Color.FromArgb(0,235,151);
             if (state=="syncing") return Cyan;
             if (state=="idle") return Color.FromArgb(166,143,255);
+            if (state=="awaiting") return Gold;
             if (state=="mcp") return Color.FromArgb(255,103,222);
             return Color.FromArgb(255,105,113);
         }
@@ -101,6 +102,7 @@ namespace AnimusDesktop {
             if (state=="connected") return "CONECTADO";
             if (state=="syncing") return "SINCRONIZANDO";
             if (state=="idle") return "OCIOSO";
+            if (state=="awaiting") return "AGUARDANDO O HUB";
             if (state=="mcp") return "EM USO PELO MCP";
             return "DESCONECTADO";
         }
@@ -226,8 +228,13 @@ namespace AnimusDesktop {
                 else if (s.Get("connected","False")=="True") {
                     DateTime? success=Time(s.Get("last_success",""));
                     int interval; if(!Int32.TryParse(s.Get("interval_seconds","300"),out interval)) interval=300;
-                    if (success.HasValue && (DateTime.UtcNow-success.Value).TotalSeconds<Math.Max(60,interval+90))
-                        s.State=(DateTime.UtcNow-success.Value).TotalSeconds<12?"connected":"idle";
+                    if(success.HasValue) {
+                        double age=(DateTime.UtcNow-success.Value).TotalSeconds;
+                        if(age >= 0 && age < Math.Max(60,interval+90))
+                            s.State=age<12?"connected":"idle";
+                        else
+                            s.State="awaiting";
+                    }
                 }
             } catch (Exception) {s.State="disconnected";}
             finally {
@@ -235,7 +242,7 @@ namespace AnimusDesktop {
                 s.ReadMcp(data);
                 // A lost peer/hub confirmation remains the primary alert. MCP and
                 // synchronization are independent secondary activities in the panel.
-                if(s.State!="disconnected" && s.McpRecent)s.State="mcp";
+                if(s.State!="disconnected" && s.State!="awaiting" && s.McpRecent)s.State="mcp";
             }
             return s;
         }
@@ -273,6 +280,7 @@ namespace AnimusDesktop {
             menu.Items.Add("Conhecimento Obsidian",null,(o,e)=>OpenKnowledge());
             menu.Items.Add("Sincronizar agora",null,(o,e)=>Sync());
             menu.Items.Add("Iniciar peer",null,(o,e)=>StartPeer());
+            menu.Items.Add("Entrar com Datano",null,(o,e)=>LoginWithDatano());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair da bandeja",null,(o,e)=>ExitThread());
             tray=new NotifyIcon {Visible=true,ContextMenuStrip=menu,Text="Animus"};
@@ -312,6 +320,26 @@ namespace AnimusDesktop {
                 Process p=Process.Start(info);p.BeginOutputReadLine();p.BeginErrorReadLine();p.EnableRaisingEvents=true;p.Exited+=(o,e)=>p.Dispose();
                 Feedback="Inicialização solicitada ao Windows. Aguarde a conexão do peer.";
             } catch(Exception){Feedback="Instale o serviço do peer para iniciá-lo pela bandeja.";}
+        }
+        public void LoginWithDatano() {
+            try {
+                string python=Path.Combine(data,"peer-runtime","0.10.1","Scripts","python.exe");
+                if(!File.Exists(python))python=Path.Combine(data,"runtime","Scripts","python.exe");
+                if(!File.Exists(python)){Feedback="Instale o runtime do peer para entrar com Datano.";return;}
+                ProcessStartInfo command=new ProcessStartInfo(python,"-m animus.cli peer-login");
+                command.UseShellExecute=false;command.CreateNoWindow=true;command.WorkingDirectory=data;
+                command.EnvironmentVariables["ANIMUS_DATA_DIR"]=data;
+                Process process=Process.Start(command);
+                Feedback="Aguarde a autorização no navegador.";
+                process.Exited+=(o,e)=>{
+                    try {
+                        Feedback=process.ExitCode==0
+                            ?"Conta Datano vinculada. Reinicie o daemon se precisar recarregar a configuração."
+                            :"Não foi possível entrar. Confira a versão do peer e a autorização no navegador.";
+                    } finally { process.Dispose(); }
+                };
+                process.EnableRaisingEvents=true;
+            } catch(Exception) {Feedback="Não foi possível abrir o login Datano.";}
         }
         public void OpenFolder(){try{Process.Start(new ProcessStartInfo("explorer.exe", "\""+data+"\""){UseShellExecute=true});}catch(Exception){Feedback="Pasta local indisponível.";}}
         public void OpenKnowledge() {
@@ -373,6 +401,7 @@ namespace AnimusDesktop {
             AddLabel("MEMORY SYNCHRONIZATION",32,82,210,20,8,Brand.Muted);
             AddLabel("◈   Visão geral",32,162,204,35,12,Brand.Cyan);
             AddButton("Conhecimento Obsidian",30,216,206,(o,e)=>app.OpenKnowledge());
+            AddButton("Entrar com Datano",30,263,206,(o,e)=>app.LoginWithDatano());
             AddLabel("Sua memória, conectada.",32,404,205,25,11,Brand.Text);
             AddLabel("CRÉDITOS",32,448,210,20,8,Brand.Gold);
             AddLabel("Guilherme Pinheiro",32,472,210,23,10,Brand.Text);
@@ -419,13 +448,16 @@ namespace AnimusDesktop {
             snapshot=value;frame=tick;state.Text=Brand.LabelFor(value.State);state.ForeColor=Brand.ColorFor(value.State);
             description.Text=value.State=="mcp"?(value.ActiveCalls>0?value.ActiveCalls+" chamada(s) ativa(s) · "+value.ActiveClients+" processo(s) MCP":"Chamada concluída · retornando ao estado do peer."):
                 value.State=="syncing"?(value.Get("phase","")=="collecting"?"Organizando as memórias deste dispositivo.":"Trocando memórias com o hub autenticado."):
-                value.State=="idle"?"Tudo em seu ritmo. Aguardando o próximo ciclo.":value.State=="connected"?"Conexão autenticada confirmada pelo peer.":"Sem conexão confirmada. Suas memórias permanecem locais.";
+                value.State=="idle"?"Tudo em seu ritmo. Aguardando o próximo ciclo.":
+                value.State=="awaiting"?"O peer está ativo e aguarda uma nova resposta do Hub.":
+                value.State=="connected"?"Conexão autenticada confirmada pelo peer.":"Sem conexão confirmada. Suas memórias permanecem locais.";
             connection.Text=value.State=="mcp"?(value.PeerState=="syncing"?"● Sincronização também em andamento":"● Hub conectado · acesso local pelo MCP"):
                 value.State=="disconnected"?(value.ActiveCalls>0?"● MCP local ativo: "+value.ActiveCalls+" chamada(s) · hub desconectado":"O peer tenta novamente no próximo ciclo."):
+                value.State=="awaiting"?"● Próxima sincronização ainda sem confirmação":
                 value.State=="idle"?"● Conectado ao hub · em segundo plano":"● Peer em execução · sincronização protegida";
             values[0].Text=value.Number("total_memories");values[1].Text=value.Number("unsynced");values[2].Text=value.Number("workspaces");
             lastSync.Text="Última conexão: "+LocalTime("last_success");lastCycle.Text="Último ciclo: "+LocalTime("last_cycle");
-            version.Text="Peer "+value.Get("version","—")+" · Desktop 0.9.5.3";feedback.Text=app.Feedback;
+            version.Text="Peer "+value.Get("version","—")+" · Desktop "+System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;feedback.Text=app.Feedback;
             activity.BeginUpdate();activity.Items.Clear();
             object raw;
             if(value.Values.TryGetValue("events",out raw) && raw is IEnumerable) {
