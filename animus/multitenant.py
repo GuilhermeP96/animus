@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS connector_workspaces (
     user_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
+    workspace_ids TEXT,
     PRIMARY KEY (user_id, client_id)
 );
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -225,6 +226,8 @@ def ensure_multitenant_schema(conn: sqlite3.Connection) -> None:
     under the ``default`` tenant / instance / private area.
     """
     conn.executescript(_MULTITENANT_TABLES)
+    if "workspace_ids" not in _table_columns(conn, "connector_workspaces"):
+        conn.execute("ALTER TABLE connector_workspaces ADD COLUMN workspace_ids TEXT")
     existing = _table_columns(conn, "memories")
     for name, ddl in _MEMORY_COLUMNS:
         if name not in existing:

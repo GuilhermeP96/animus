@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 
 from animus.collector.models import Memory, MemoryType
 from animus.multitenant import (
-    DEFAULT_USER_ID, AccessDenied, adopt_legacy_memories, ensure_multitenant_schema,
-    scope_for_node,
+    DEFAULT_AREA_ID, DEFAULT_USER_ID, AccessDenied, adopt_legacy_memories,
+    create_workspace, ensure_multitenant_schema, remove_member, scope_for_node,
 )
 from animus.server.app import admin_router
 from animus.server import admin_auth, admin_routes, connector_api
@@ -103,7 +103,7 @@ def test_entra_owner_login_preserves_identity_and_enrolled_peers(provisioned_hub
 
 
 def test_connector_requires_delegated_token_and_applies_selected_workspace(
-    provisioned_hub, hub_config,
+    provisioned_hub, hub_config, engine,
 ):
     client, mint = provisioned_hub
     assert _login(client, mint).status_code == 302
@@ -128,6 +128,18 @@ def test_connector_requires_delegated_token_and_applies_selected_workspace(
     assert client.put(admin, json={"workspace_id": items["Other"]}).status_code == 200
     found = client.post(path, json={"query": "needle"}, headers=headers)
     assert [entry["excerpt"] for entry in found.json()["results"]] == ["needle in Other"]
+    selected = client.put(admin, json={"all_workspaces": True})
+    assert selected.json() == {"selected_workspace_id": None, "all_workspaces": True}
+    late = create_workspace(engine.conn, area_id=DEFAULT_AREA_ID, name="Later", owner_user_id=DEFAULT_USER_ID)
+    engine.index_memory(
+        Memory(type=MemoryType.USER_NOTE, source_node="enrolled-peer", content="needle in Later"),
+        scope={"workspace_id": late, "owner_user_id": DEFAULT_USER_ID},
+    )
+    found = client.post(path, json={"query": "needle"}, headers=headers)
+    assert {entry["excerpt"] for entry in found.json()["results"]} == {"needle in Allowed", "needle in Other"}
+    remove_member(engine.conn, workspace_id=items["Other"], user_id=DEFAULT_USER_ID)
+    found = client.post(path, json={"query": "needle"}, headers=headers)
+    assert [entry["excerpt"] for entry in found.json()["results"]] == ["needle in Allowed"]
     assert client.put(admin, json={}).status_code == 200
     assert client.post(path, json={"query": "needle"}, headers=headers).status_code == 403
 

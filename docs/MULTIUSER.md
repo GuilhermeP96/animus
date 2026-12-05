@@ -94,10 +94,12 @@ access tokens. Configure the consumer with the tenant-specific Entra
 authorization/token endpoints and the callback URI supplied by Muse.
 
 After signing in as the owner, open `/admin/connectors` and select one
-workspace. The connector calls `POST /api/connectors/search` with a
+workspace or explicitly approve all workspaces the owner can access at
+that time. The connector calls `POST /api/connectors/search` with a
 delegated Bearer access token and a JSON body containing `query` and
 an optional `limit` (1–20). The Hub rechecks active membership on each
-call and uses the one stored workspace; the client cannot supply a
+call and intersects the approved workspace IDs with the current grants.
+Workspaces created after the approval require a new approval. The client cannot supply a
 workspace selector in the search request. Selecting **Sem acesso**
 revokes the stored grant. A newly registered Entra user receives no
 workspace grants automatically.

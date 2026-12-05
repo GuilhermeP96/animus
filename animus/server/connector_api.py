@@ -1,5 +1,6 @@
 """Delegated, workspace-bound read access for the Muse connector."""
 
+import json
 from functools import lru_cache
 from uuid import UUID
 
@@ -131,17 +132,19 @@ async def selectable_workspaces(request: Request, user_id: str = DEFAULT_USER_ID
     with engine._lock:
         available = set(accessible_workspace_ids(engine.conn, user_id, DEFAULT_INSTANCE_ID))
         current = engine.conn.execute(
-            "SELECT workspace_id FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
+            "SELECT workspace_id, workspace_ids FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
             (user_id, client_id),
         ).fetchone()
         rows = engine.conn.execute("SELECT id, name FROM workspaces ORDER BY name, id").fetchall()
     return {"workspaces": [dict(row) for row in rows if row["id"] in available],
-            "selected_workspace_id": current[0] if current and current[0] in available else None}
+            "selected_workspace_id": current[0] if current and current[0] in available else None,
+            "all_workspaces": bool(current and current[1] is not None)}
 
 
 class WorkspaceSelection(BaseModel):
     user_id: str = Field(default=DEFAULT_USER_ID, max_length=128)
     workspace_id: str | None = Field(default=None, max_length=128)
+    all_workspaces: bool = False
 
 
 @router.put("/admin/api/connectors/workspaces")
@@ -151,8 +154,12 @@ async def select_workspace(request: Request, selection: WorkspaceSelection,
     _, _, client_id, _ = _connector_settings(request)
     user_id = selection.user_id
     workspace_id = selection.workspace_id
+    if workspace_id is not None and selection.all_workspaces:
+        raise HTTPException(status_code=422, detail="Choose one workspace or the current account scope")
+    if selection.all_workspaces and user_id != session.user_id:
+        raise HTTPException(status_code=403, detail="Only the signed-in owner can authorize their full scope")
     with engine._lock, engine.conn:
-        if workspace_id is None:
+        if workspace_id is None and not selection.all_workspaces:
             engine.conn.execute(
                 "DELETE FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
                 (user_id, client_id),
@@ -163,18 +170,20 @@ async def select_workspace(request: Request, selection: WorkspaceSelection,
                 "SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL AND auth_provider = ?",
                 (user_id, AUTH_ENTRA_OIDC),
             ).fetchone()
-            if not active or workspace_id not in accessible_workspace_ids(
-                engine.conn, user_id, DEFAULT_INSTANCE_ID,
-            ):
+            available = accessible_workspace_ids(engine.conn, user_id, DEFAULT_INSTANCE_ID)
+            if not active or not available or (workspace_id is not None and workspace_id not in available):
                 raise HTTPException(status_code=403, detail="This account cannot access that workspace")
+            selected = json.dumps(available) if selection.all_workspaces else None
             engine.conn.execute(
-                "INSERT INTO connector_workspaces (user_id, client_id, workspace_id) VALUES (?, ?, ?)"
-                " ON CONFLICT(user_id, client_id) DO UPDATE SET workspace_id = excluded.workspace_id",
-                (user_id, client_id, workspace_id),
+                "INSERT INTO connector_workspaces (user_id, client_id, workspace_id, workspace_ids)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(user_id, client_id) DO UPDATE SET"
+                " workspace_id = excluded.workspace_id, workspace_ids = excluded.workspace_ids",
+                (user_id, client_id, workspace_id or "", selected),
             )
             log_audit(engine.conn, session.user_id, "connector.workspace.select",
-                      workspace_id=workspace_id, detail=user_id)
-    return {"selected_workspace_id": workspace_id}
+                      workspace_id=workspace_id or "",
+                      detail=f"{user_id}: {len(available) if selection.all_workspaces else 1} workspaces")
+    return {"selected_workspace_id": workspace_id, "all_workspaces": selection.all_workspaces}
 
 
 class ConnectorSearch(BaseModel):
@@ -189,11 +198,16 @@ def _search_for_subject(subject: str, client_id: str, data: ConnectorSearch):
         user = _active_user(engine.conn, subject)
         if user:
             grant = engine.conn.execute(
-                "SELECT workspace_id FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
+                "SELECT workspace_id, workspace_ids FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
                 (user[0], client_id),
             ).fetchone()
-            if grant and grant[0] in accessible_workspace_ids(engine.conn, user[0], DEFAULT_INSTANCE_ID):
-                matches = engine.search(data.query, allowed_workspace_ids=[grant[0]], limit=data.limit)
+            if grant:
+                selected = {grant[0]} if grant[1] is None else set(json.loads(grant[1]))
+                available = set(accessible_workspace_ids(engine.conn, user[0], DEFAULT_INSTANCE_ID))
+                allowed = sorted(selected & available)
+                if not allowed:
+                    raise HTTPException(status_code=403, detail="There is no accessible selected workspace")
+                matches = engine.search(data.query, allowed_workspace_ids=allowed, limit=data.limit)
                 return {"results": [{
                     "id": row["id"], "title": row["title"], "excerpt": row["content"][:2000],
                     "timestamp": row["timestamp"],

@@ -179,7 +179,11 @@
         }
 
         .btn-login {
+            display: flex;
+            align-items: center;
+            justify-content: center;
             width: 100%;
+            min-height: 48px;
             padding: 14px;
             background: linear-gradient(135deg, rgba(0, 212, 255, 0.15), rgba(0, 212, 255, 0.05));
             border: 1px solid rgba(0, 212, 255, 0.4);
@@ -192,7 +196,39 @@
             cursor: pointer;
             transition: all 0.3s;
             font-family: inherit;
+            text-align: center;
+            text-decoration: none;
             margin-top: 8px;
+        }
+
+        .btn-login-sso { margin-top: 0; }
+
+        .btn-login-local {
+            background: transparent;
+            border-color: var(--border);
+            color: var(--white);
+        }
+
+        .btn-login:focus-visible {
+            outline: 2px solid var(--glow);
+            outline-offset: 3px;
+        }
+
+        .login-divider {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin: 22px 0;
+            color: var(--text);
+            font-size: 11px;
+        }
+
+        .login-divider::before,
+        .login-divider::after {
+            content: '';
+            flex: 1;
+            height: 1px;
+            background: var(--border);
         }
 
         .btn-login:hover {
@@ -220,8 +256,21 @@
             text-align: center;
             margin-top: 24px;
             font-size: 10px;
-            color: #3a4a5a;
+            color: var(--text);
             letter-spacing: 1px;
+            line-height: 1.6;
+        }
+
+        .login-footer a { color: var(--text); text-underline-offset: 2px; }
+
+        @media (max-width: 480px), (max-height: 720px) {
+            .login-brand { margin-bottom: 24px; }
+            .login-icon { font-size: 54px; margin-bottom: 8px; line-height: 1.15; }
+            .login-title { font-size: 29px; }
+            .login-subtitle { letter-spacing: 2px; }
+            .login-card { padding: 28px 24px; }
+            .login-header { margin-bottom: 22px; }
+            .btn-login { letter-spacing: 2px; }
         }
 
         /* Decorative corners */
@@ -260,6 +309,11 @@
             <div class="error-msg">⚠ {{ error }}</div>
             {% endif %}
 
+            {% if entra_enabled %}
+            <a class="btn-login btn-login-sso" href="/login/entra">Entrar com Microsoft</a>
+            <div class="login-divider">ou use suas credenciais locais</div>
+            {% endif %}
+
             <form method="POST" action="/login" data-turnstile-login data-sitekey="{{ turnstile.siteKey or '' }}">
                 <div class="form-group">
                     <label class="form-label" for="username">Subject ID</label>
@@ -271,12 +325,9 @@
                     <input class="form-input" type="password" id="password" name="password"
                            placeholder="Enter your access code" required autocomplete="current-password">
                 </div>
-                <button type="submit" class="btn-login">Enter the Animus</button>
+                <button type="submit" class="btn-login{% if entra_enabled %} btn-login-local{% endif %}">Enter the Animus</button>
             </form>
 
-            {% if entra_enabled %}
-            <a class="btn-login" href="/login/entra">Entrar com Microsoft</a>
-            {% endif %}
             <div class="login-footer">
                 Proteção contra automação por Cloudflare Turnstile. <a href="https://datano.com.br/politica-de-privacidade">Privacidade</a> · <a href="https://datano.com.br/termos-de-uso">Termos de uso</a> · <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>
                 <br>AUTHORIZED PERSONNEL ONLY

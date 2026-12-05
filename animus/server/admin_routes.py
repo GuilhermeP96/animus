@@ -98,7 +98,9 @@ async def login_submit(request: Request):
         status, error = denied.status, str(denied)
     if 'application/json' in request.headers.get('accept',''):
         return JSONResponse({'error':error}, status_code=status)
-    return templates.TemplateResponse(request,'login.html',{'error':error,'turnstile':public_config()},status_code=status)
+    return templates.TemplateResponse(request, "login.html", {
+        "error": error, "turnstile": public_config(), "entra_enabled": _entra_available(request),
+    }, status_code=status)
 
 
 @router.get("/logout")

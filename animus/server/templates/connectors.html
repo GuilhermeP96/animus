@@ -6,9 +6,10 @@
 <h1 class="page-title">Acesso a workspaces</h1>
 <form class="card" id="workspace-form">
     <div class="card-body">
-        <label for="workspace-select">Workspace de leitura do Eddie</label>
+        <label for="workspace-select">Workspaces de leitura do Eddie</label>
         <select id="workspace-select" disabled>
             <option value="">Sem acesso</option>
+            <option value="all-current-workspaces">Todos os workspaces que posso acessar agora</option>
         </select>
         <button class="btn" type="submit" disabled>Salvar seleção</button>
         <p id="workspace-status" role="status"></p>
@@ -47,7 +48,7 @@ callApi(workspaceUrl).then(result => {
     for (const workspace of result.workspaces) {
         workspaceSelect.add(new Option(workspace.name, workspace.id));
     }
-    workspaceSelect.value = result.selected_workspace_id || '';
+    workspaceSelect.value = result.all_workspaces ? 'all-current-workspaces' : result.selected_workspace_id || '';
     workspaceSelect.disabled = false;
     workspaceForm.querySelector('button').disabled = false;
 }).catch(error => {
@@ -57,8 +58,12 @@ callApi(workspaceUrl).then(result => {
 workspaceForm.addEventListener('submit', async event => {
     event.preventDefault();
     try {
-        const selection = await callApi(workspaceUrl, 'PUT', {workspace_id: workspaceSelect.value || null});
-        workspaceStatus.textContent = selection.selected_workspace_id ? 'Acesso de leitura salvo.' : 'Acesso revogado.';
+        const all = workspaceSelect.value === 'all-current-workspaces';
+        const selection = await callApi(workspaceUrl, 'PUT', {
+            workspace_id: all ? null : workspaceSelect.value || null, all_workspaces: all
+        });
+        workspaceStatus.textContent = selection.selected_workspace_id || selection.all_workspaces
+            ? 'Acesso de leitura salvo.' : 'Acesso revogado.';
     } catch (error) {
         workspaceStatus.textContent = error.message;
     }
