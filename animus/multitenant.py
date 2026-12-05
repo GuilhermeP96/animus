@@ -190,6 +190,19 @@ CREATE TABLE IF NOT EXISTS connector_workspaces (
     workspace_ids TEXT,
     PRIMARY KEY (user_id, client_id)
 );
+CREATE TABLE IF NOT EXISTS account_peer_keys (
+    node_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    secret TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peer_login_requests (
+    code TEXT PRIMARY KEY,
+    poll_hash TEXT NOT NULL UNIQUE,
+    node_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    approved_user TEXT
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     at TEXT NOT NULL,

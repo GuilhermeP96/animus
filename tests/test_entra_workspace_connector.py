@@ -17,7 +17,7 @@ from animus.multitenant import (
     create_workspace, ensure_multitenant_schema, remove_member, scope_for_node,
 )
 from animus.server.app import admin_router
-from animus.server import admin_auth, admin_routes, connector_api
+from animus.server import admin_auth, admin_routes, connector_api, peer_enrollment
 from animus.server.oidc import EntraOIDC, entra_subject
 
 
@@ -41,7 +41,7 @@ def provisioned_hub(monkeypatch, hub_config, engine, tmp_path):
     monkeypatch.setattr(admin_routes, "provisioned_peer_ids", lambda path: ["enrolled-peer"])
     monkeypatch.setattr(admin_auth, "_ADMIN_SECRET_RAW", "local-fixture-session-secret")
     monkeypatch.setattr(admin_auth, "ADMIN_SECRET", str(uuid4()))
-    for module in (admin_routes, connector_api):
+    for module in (admin_routes, connector_api, peer_enrollment):
         monkeypatch.setattr(module, "get_config", lambda: hub_config)
         monkeypatch.setattr(module, "get_engine", lambda: engine)
 
@@ -70,12 +70,13 @@ def provisioned_hub(monkeypatch, hub_config, engine, tmp_path):
     app = FastAPI()
     app.include_router(admin_router)
     app.include_router(connector_api.router)
+    app.include_router(peer_enrollment.router)
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
         yield client, mint
 
 
-def _login(client, mint, *, state_override=None, **claims):
-    started = client.get("/login/entra")
+def _login(client, mint, *, state_override=None, peer_code="", **claims):
+    started = client.get("/login/entra", params={"peer_code": peer_code})
     assert started.status_code == 302
     params = parse_qs(urlsplit(started.headers["Location"]).query)
     claims.setdefault("nonce", params["nonce"][0])
@@ -182,3 +183,82 @@ def test_entra_code_exchange_uses_certificate_assertion(tmp_path, monkeypatch):
         **kwargs, transport=httpx.MockTransport(exchange),
     ))
     assert oidc.exchange_code("fixture-code", "fixture-verifier")["id_token"] == "fixture"
+
+
+def test_peer_enrollment_requires_datano_owner_and_uses_private_poll_token(
+    provisioned_hub, engine, monkeypatch,
+):
+    client, mint = provisioned_hub
+    monkeypatch.setattr(peer_enrollment, "peer_secret_for_instance", lambda *_: "")
+    start = client.post("/api/peers/login/start", json={
+        "node_id": "new-peer", "node_name": "Fixture desktop",
+    })
+    assert start.status_code == 200
+    enrollment = start.json()
+    code = parse_qs(urlsplit(enrollment["verification_uri"]).query)["code"][0]
+    token = enrollment["poll_token"]
+    assert token not in enrollment["verification_uri"]
+    auth_path = "/admin/peers/authorize"
+    poll_path = "/api/peers/login/poll"
+    assert client.get(auth_path, params={"code": code}).headers["Location"] == f"/login/entra?peer_code={code}"
+    assert client.post(auth_path, data={"code": code}).status_code == 403
+    assert client.post(poll_path, json={"poll_token": token}).status_code == 202
+    finished = _login(client, mint, peer_code=code)
+    assert finished.headers["Location"] == f"{auth_path}?code={code}"
+    page = client.get(auth_path, params={"code": code})
+    assert "Fixture desktop" in page.text and token not in page.text
+    assert client.post(auth_path, data={"code": code}, headers={"Origin": "https://other.test"}).status_code == 403
+    assert client.post(auth_path, data={"code": code}, headers={"Origin": "https://testserver"}).status_code == 303
+    received = client.post(poll_path, json={"poll_token": token})
+    assert received.status_code == 200 and received.headers["Cache-Control"] == "no-store"
+    key = received.json()["peer_key"]
+    assert received.json()["node_id"] == "new-peer"
+    assert peer_enrollment.managed_peer_key(engine, "new-peer") == key
+    assert scope_for_node(engine.conn, "new-peer").user_id == DEFAULT_USER_ID
+    assert client.delete("/admin/api/entra/peer-keys/new-peer").status_code == 200
+    assert client.post(poll_path, json={"poll_token": token}).status_code == 404
+    assert peer_enrollment.managed_peer_key(engine, "new-peer") == ""
+
+
+def test_peer_login_cli_saves_new_credential_only_after_authenticated_sync(monkeypatch, tmp_path):
+    import secrets
+    import time
+    import webbrowser
+
+    from typer.testing import CliRunner
+
+    from animus.cli import app as peer_cli
+    from animus.config import AnimusConfig
+    from animus.network.crypto import verify_auth_header
+
+    cfg = AnimusConfig(data_dir=tmp_path, node_id="fixture-peer", node_role="peer")
+    secret = secrets.token_urlsafe(48)
+    opened = []
+    saved = []
+    monkeypatch.setattr(AnimusConfig, "load", lambda: cfg)
+    monkeypatch.setattr(AnimusConfig, "save", lambda self: saved.append(self.hub_url))
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    httpx_client = httpx.Client
+
+    def exchange(request):
+        if request.url.path == "/api/peers/login/start":
+            return httpx.Response(200, json={
+                "verification_uri": "https://hub.test/admin/peers/authorize?code=fixture",
+                "poll_token": "fixture-private-token", "expires_in": 600, "interval": 3,
+            })
+        if request.url.path == "/api/peers/login/poll":
+            assert not saved
+            return httpx.Response(200, json={"node_id": cfg.node_id, "peer_key": secret})
+        assert request.url.path == "/api/sync/pull"
+        assert not saved and verify_auth_header(secret, dict(request.headers), body=request.content)
+        return httpx.Response(200, json={"count": 0})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: httpx_client(
+        transport=httpx.MockTransport(exchange), **kwargs,
+    ))
+    outcome = CliRunner().invoke(peer_cli, ["peer-login", "--hub", "https://hub.test"])
+    assert outcome.exit_code == 0, outcome.output
+    assert saved == ["https://hub.test"] and cfg.server_secret == secret
+    assert len(opened) == 1 and "fixture-private-token" not in opened[0]
+    assert secret not in outcome.output

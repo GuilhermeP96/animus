@@ -71,6 +71,16 @@ second workspace that references the origin memories by id
   currently enabled entries in the Hub's per-node registry to that owner,
   preserving explicit bindings. Peers keep their existing HMAC protocol.
   A new registered key requires an explicit user binding after the cutover.
+
+### Sign in on a peer
+
+Run `animus peer-login --hub https://animus.datano.com.br` in a peer build
+that includes account enrollment. Sign in to Datano in the browser and
+check the displayed Node ID before approving. The peer retrieves its
+credential directly over HTTPS, verifies authenticated sync, then saves
+the configuration. A device already running the daemon reloads this
+configuration on the next service start. Existing Node IDs and the
+licensing gate remain in force.
 - **Linux AD** — separate connectors in `animus/server/directory.py`:
   OpenLDAP, FreeIPA, SSSD+AD, Samba AD. Configure `directory_provider`,
   `ldap_url`, `ldap_bind_dn`, `ldap_bind_password`, `ldap_base_dn`.

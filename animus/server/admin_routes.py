@@ -138,10 +138,12 @@ def _entra_available(request: Request) -> bool:
 
 
 @router.get("/login/entra", name="admin_login_entra")
-async def login_entra(request: Request):
+async def login_entra(request: Request, peer_code: str = ""):
     """Begin a single-tenant authorization code flow for the Hub owner."""
     if not _entra_available(request):
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
+    if peer_code and not re.fullmatch(r"[a-f0-9]{32}", peer_code):
+        raise HTTPException(status_code=400, detail="Invalid peer authorization code")
     client = EntraOIDC.from_config(get_config())
     verifier, challenge = pkce_pair()
     state = secrets.token_urlsafe(32)
@@ -153,7 +155,7 @@ async def login_entra(request: Request):
     except (httpx.HTTPError, ValueError, KeyError):
         raise HTTPException(status_code=503, detail="Entra ID is unavailable") from None
     response = RedirectResponse(url=url, status_code=302, headers={"Cache-Control": "no-store"})
-    response.set_cookie(_ENTRA_TRANSACTION, f"{state}.{nonce}.{verifier}",
+    response.set_cookie(_ENTRA_TRANSACTION, f"{state}.{nonce}.{verifier}.{peer_code}",
                         httponly=True, secure=True, samesite="lax", max_age=600, path="/")
     return response
 
@@ -168,10 +170,10 @@ async def login_entra_callback(request: Request, code: str = "",
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
     config = get_config()
     transaction = request.cookies.get(_ENTRA_TRANSACTION, "").split(".")
-    if (not code or not state.isascii() or len(transaction) != 3
+    if (not code or not state.isascii() or len(transaction) not in {3, 4}
             or not hmac.compare_digest(transaction[0], state)):
         raise HTTPException(status_code=400, detail="Invalid Entra sign-in state")
-    _, nonce, verifier = transaction
+    _, nonce, verifier, *continuation = transaction
     client = EntraOIDC.from_config(config)
     try:
         tokens = await run_in_threadpool(client.exchange_code, code, verifier)
@@ -199,7 +201,9 @@ async def login_entra_callback(request: Request, code: str = "",
     except (OSError, ValueError, TypeError):
         raise HTTPException(status_code=503, detail="The peer registry is unavailable") from None
     token = create_session_token(email or user_id, user_id=user_id)
-    response = RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
+    peer_code = continuation[0] if continuation else ""
+    destination = f"/admin/peers/authorize?code={peer_code}" if re.fullmatch(r"[a-f0-9]{32}", peer_code) else "/admin"
+    response = RedirectResponse(url=destination, status_code=302, headers={"Cache-Control": "no-store"})
     set_session_cookie(response, token)
     response.delete_cookie(_ENTRA_TRANSACTION, path="/", secure=True, httponly=True)
     return response

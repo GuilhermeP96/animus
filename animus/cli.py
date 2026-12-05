@@ -78,6 +78,72 @@ def init():
     console.print("\n  Run [bold]animus collect[/] to start gathering memories.")
 
 
+@app.command("peer-login")
+def peer_login(hub: Optional[str] = typer.Option(None, help="HTTPS address of the Animus Hub.")):
+    """Approve this peer using the Datano account in your browser."""
+    import json
+    import time
+    import webbrowser
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from . import __version__
+    from .network.crypto import create_auth_header
+
+    config = AnimusConfig.load()
+    base = (hub or config.hub_url).rstrip("/")
+    url = urlsplit(base)
+    if (config.node_role == "hub" or config.instance_id != "default" or url.scheme != "https"
+            or not url.hostname or url.username or url.path or url.query or url.fragment):
+        console.print("Informe a URL HTTPS do Hub Datano em um peer da instância padrão.")
+        raise typer.Exit(1)
+
+    try:
+        with httpx.Client(timeout=15, headers=config.cloudflare_access_headers()) as client:
+            start = client.post(base + "/api/peers/login/start",
+                                json={"node_id": config.node_id, "node_name": config.node_name})
+            start.raise_for_status()
+            request = start.json()
+            verification = urlsplit(request["verification_uri"])
+            if (verification.scheme, verification.netloc, verification.path) != (
+                "https", url.netloc, "/admin/peers/authorize",
+            ):
+                raise ValueError("URL de autorização inválida")
+            console.print(f"Autorize este peer em {verification.geturl()}", markup=False)
+            webbrowser.open(verification.geturl())
+            deadline = time.monotonic() + min(int(request["expires_in"]), 600)
+            interval = min(max(int(request.get("interval", 3)), 2), 10)
+            while time.monotonic() < deadline:
+                time.sleep(interval)
+                check = client.post(base + "/api/peers/login/poll",
+                                    json={"poll_token": request["poll_token"]})
+                if check.status_code == 202:
+                    continue
+                check.raise_for_status()
+                approved = check.json()
+                if approved["node_id"] != config.node_id:
+                    raise ValueError("Identidade aprovada incompatível")
+                key = approved["peer_key"]
+                body = json.dumps({"node_id": config.node_id, "node_name": config.node_name,
+                                   "node_version": __version__, "limit": 0})
+                headers = create_auth_header(key, config.node_id, body=body)
+                check = client.post(base + "/api/sync/pull", content=body,
+                                    headers={**headers, "Content-Type": "application/json"})
+                check.raise_for_status()
+                config.hub_url = base
+                config.server_secret = key
+                config.save()
+                console.print("Peer autorizado. Se o daemon já estiver em execução, reinicie-o para recarregar a configuração.")
+                return
+            console.print("A autorização expirou. Execute o comando novamente.")
+    except httpx.HTTPStatusError as exc:
+        console.print(f"O Hub recusou a operação (HTTP {exc.response.status_code}).")
+    except (httpx.RequestError, ValueError, TypeError, KeyError, OSError):
+        console.print("Falha ao concluir a autorização do peer.")
+    raise typer.Exit(1)
+
+
 @app.command()
 def config_show():
     """Show current configuration."""

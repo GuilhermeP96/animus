@@ -4,6 +4,12 @@ All notable changes to **Animus** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-05 — Peer account enrollment
+
+- Native peers can authenticate through Datano using `animus peer-login`.
+  The device retrieves its credential privately after browser approval.
+- Existing peer IDs and credentials remain valid during account enrollment.
+
 ## [0.10.0] - 2026-12-05 — Multi-user, workspaces and directory integration
 
 - Multi-user hub: tenants, users, instances, areas and workspaces with
@@ -19,8 +25,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   OpenLDAP, FreeIPA, SSSD+AD and Samba AD.
 - MCP `animus_search` accepts `workspace_id` and forwards the peer's
   instance scope to the hub.
-- Fixed #13: unknown Node ID now returns 404 with the provisioned list
-  (was 409); missing Node ID returns 400 with the list.
+- Fixed #13: unknown Node ID returns 409 with the provisioned list;
+  missing Node ID returns 400 with the list.
 - Fixed #14: desktop installer only takes folder ownership when
   elevated; otherwise it tightens the ACL and explains how to re-run
   as administrator instead of aborting the install.

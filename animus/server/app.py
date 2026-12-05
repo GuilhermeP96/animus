@@ -326,6 +326,8 @@ from .admin_routes import router as admin_router  # noqa: E402
 app.include_router(admin_router)
 from .connector_api import router as connector_router  # noqa: E402
 app.include_router(connector_router)
+from .peer_enrollment import router as enrollment_router, managed_peer_key  # noqa: E402
+app.include_router(enrollment_router)
 
 
 @app.middleware("http")
@@ -368,6 +370,13 @@ async def security_headers_middleware(request: Request, call_next):
 
 # ── Auth Dependency ──
 
+def _resolve_peer_secret(config, instance_id: str, node_id: str) -> str:
+    secret = peer_secret_for_instance(config, instance_id, node_id)
+    if secret or not node_id or instance_id != DEFAULT_INSTANCE_ID or not config.entra_owner_object_id:
+        return secret
+    return managed_peer_key(get_engine(), node_id)
+
+
 async def verify_peer(request: Request) -> str:
     """Verify peer authentication. Returns node_id.
 
@@ -384,7 +393,7 @@ async def verify_peer(request: Request) -> str:
         request.state.scope = AccessScope(allowed_workspace_ids=None)
         return node_id
     try:
-        secret = peer_secret_for_instance(
+        secret = _resolve_peer_secret(
             config, instance_id, request.headers.get('x-animus-node', ''))
     except (OSError, ValueError, TypeError):
         raise HTTPException(status_code=503, detail='Peer credential registry unavailable') from None
@@ -840,7 +849,7 @@ async def websocket_sync(ws: WebSocket):
         # the signed body, so a stolen header alone can't be replayed
         # against a different handshake.
         try:
-            secret = peer_secret_for_instance(config, instance_id, peer_node_id)
+            secret = _resolve_peer_secret(config, instance_id, peer_node_id)
         except (OSError, ValueError, TypeError):
             await ws.close(code=1013, reason='Peer credential registry unavailable')
             return
@@ -896,7 +905,7 @@ async def websocket_sync(ws: WebSocket):
         # Message loop
         while True:
             raw = await ws.receive_text()
-            if secret and peer_secret_for_instance(config, instance_id, peer_node_id) != secret:
+            if secret and _resolve_peer_secret(config, instance_id, peer_node_id) != secret:
                 await ws.close(code=4003, reason='Peer credential changed')
                 return
             msg = SyncProtocol.parse(raw)

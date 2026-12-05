@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% set active_page = "peers" %}
+{% block title %}Autorizar peer{% endblock %}
+{% block breadcrumb %}Autorizar peer{% endblock %}
+{% block content %}
+<h1 class="page-title">Autorizar peer</h1>
+<section class="card">
+    <div class="card-body">
+        <p>{{ peer.node_name or peer.node_id }}</p>
+        <p>Node ID <code>{{ peer.node_id }}</code></p>
+        {% if peer.approved_user %}
+        <p role="status">Peer autorizado. A sincronização pode continuar no dispositivo.</p>
+        {% else %}
+        <form method="post" action="/admin/peers/authorize">
+            <input type="hidden" name="code" value="{{ code }}">
+            <button type="submit" class="btn">Autorizar este dispositivo</button>
+        </form>
+        {% endif %}
+    </div>
+</section>
+{% endblock %}
