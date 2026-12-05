@@ -118,6 +118,18 @@ workspace selector in the search request. Selecting **Sem acesso**
 revokes the stored grant. A newly registered Entra user receives no
 workspace grants automatically.
 
+Search returns matching excerpts with memory IDs and workspace names.
+`POST /api/connectors/fetch` reads the original text by `id`, requires the
+same delegated token and workspace grant, and returns `next_offset` for long
+memories. Send that value as `offset` until it is null.
+
+For a private ChatGPT plugin, use Streamable HTTP at `/mcp/dot` and a
+separate single-tenant Entra client in `ANIMUS_ENTRA_DOT_CLIENT_ID`.
+Register the exact redirect URI shown in the ChatGPT plugin management page.
+The plugin requests the Hub's delegated `Animus.Workspace.Read` scope.
+Workspace grants are stored separately for each client. Assign the approved
+workspace IDs explicitly and test `search` and `fetch` in the target Dot.
+
 ## What still needs real credentials
 
 - Entra ID app registration (client id/secret, redirect URI) and a

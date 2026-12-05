@@ -357,6 +357,7 @@ class IndexEngine:
         limit: int = 20,
         allowed_workspace_ids: Optional[list[str]] = None,
         workspace_id: Optional[str] = None,
+        excerpts_only: bool = False,
     ) -> list[dict]:
         """Full-text search across all memories — Eagle Vision.
 
@@ -380,10 +381,15 @@ class IndexEngine:
         params: list = []
 
         # FTS query
-        base_sql = """
-            SELECT m.*, rank
+        projection = """m.id, m.title, m.timestamp, coalesce(w.name, m.workspace) AS workspace,
+            length(m.content) AS content_length,
+            snippet(memories_fts, 1, '', '', ' … ', 40) AS excerpt""" if excerpts_only else "m.*, rank"
+        workspace_join = "LEFT JOIN workspaces w ON w.id = m.workspace_id" if excerpts_only else ""
+        base_sql = f"""
+            SELECT {projection}
             FROM memories_fts fts
             JOIN memories m ON m.rowid = fts.rowid
+            {workspace_join}
             WHERE memories_fts MATCH ?
         """
         params.append(match_expr)

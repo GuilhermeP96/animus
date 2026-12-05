@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from animus.multitenant import (
 )
 from animus.server.app import admin_router
 from animus.server import admin_auth, admin_routes, connector_api, peer_enrollment
+from animus.server import dot_mcp
 from animus.server.oidc import EntraOIDC, entra_subject
 
 
@@ -36,6 +38,7 @@ def provisioned_hub(monkeypatch, hub_config, engine, tmp_path):
     hub_config.entra_client_id = str(uuid4())
     hub_config.entra_owner_object_id = str(uuid4())
     hub_config.entra_connector_client_id = str(uuid4())
+    hub_config.entra_dot_client_id = str(uuid4())
     hub_config.entra_client_secret = str(uuid4())
     hub_config.entra_redirect_uri = "https://testserver/login/entra/callback"
     hub_config.server_peer_keys_file = tmp_path / "fixture-registry.json"
@@ -71,6 +74,8 @@ def provisioned_hub(monkeypatch, hub_config, engine, tmp_path):
     app = FastAPI()
     app.include_router(admin_router)
     app.include_router(connector_api.router)
+    app.include_router(dot_mcp.router)
+    monkeypatch.setattr(dot_mcp, "get_config", lambda: hub_config)
     app.include_router(peer_enrollment.router)
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
         yield client, mint
@@ -180,6 +185,74 @@ def test_connector_requires_delegated_token_and_applies_selected_workspace(
     assert [entry["excerpt"] for entry in found.json()["results"]] == ["needle in Allowed"]
     assert client.put(admin, json={}).status_code == 200
     assert client.post(path, json={"query": "needle"}, headers=headers).status_code == 403
+
+
+def test_connector_returns_matching_excerpt_and_contiguous_original_text(provisioned_hub, hub_config, engine):
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    admin = "/admin/api/connectors/workspaces"
+    workspaces = {row["name"]: row["id"] for row in client.get(admin).json()["workspaces"]}
+    assert client.put(admin, json={"workspace_id": workspaces["Allowed"]}).status_code == 200
+    doc = Memory(type=MemoryType.OBSIDIAN_NOTE, source_node="enrolled-peer",
+                 workspace="Allowed", content="antes " * 500 + " sinalmatez " + " ação\n" * 2500)
+    assert engine.index_memory(doc, synced=True, scope={
+        "workspace_id": workspaces["Allowed"], "owner_user_id": DEFAULT_USER_ID,
+    })
+    token = mint(azp=hub_config.entra_connector_client_id, ver="2.0", scp="Animus.Workspace.Read")
+    headers = {"Authorization": f"Bearer {token}"}
+    found = client.post("/api/connectors/search", headers=headers, json={"query": "sinalmatez"})
+    hit = found.json()["results"][0]
+    assert hit["id"] == doc.id and hit["workspace"] == "Allowed" and hit["truncated"]
+    assert "sinalmatez" in hit["excerpt"] and hit["content_length"] == len(doc.content)
+    fetch = "/api/connectors/fetch"
+    assert client.post(fetch, json={"id": doc.id}).status_code == 401
+    assert client.get(fetch).status_code == 405
+    first = client.post(fetch, headers=headers, json={"id": doc.id})
+    assert first.headers["cache-control"] == "private, no-store"
+    page = first.json()
+    last = client.post(fetch, headers=headers, json={"id": doc.id, "offset": page["next_offset"]}).json()
+    assert page["text"] + last["text"] == doc.content and last["next_offset"] is None
+    assert client.put(admin, json={"workspace_id": workspaces["Other"]}).status_code == 200
+    assert client.post(fetch, headers=headers, json={"id": doc.id}).status_code == 404
+
+
+def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned_hub, hub_config, engine):
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    admin = "/admin/api/connectors/workspaces"
+    allowed = next(i["id"] for i in client.get(admin).json()["workspaces"] if i["name"] == "Allowed")
+    assert client.put(admin, json={"workspace_id": allowed}).status_code == 200
+    cfg = client.get("/.well-known/oauth-protected-resource/mcp/dot").json()
+    assert cfg["resource"] == "https://testserver/mcp/dot"
+    assert cfg["scopes_supported"] == [f"api://{hub_config.entra_client_id}/Animus.Workspace.Read"]
+
+    def rpc(method, params=None, headers=None):
+        return client.post("/mcp/dot", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {},
+        }).json()
+
+    tools = rpc("tools/list")["result"]["tools"]
+    assert {item["name"] for item in tools} == {"search", "fetch"}
+    assert all(item["annotations"]["readOnlyHint"] for item in tools)
+    args = {"name": "search", "arguments": {"query": "needle"}}
+    assert "mcp/www_authenticate" in rpc("tools/call", args)["result"]["_meta"]
+    muse = mint(azp=hub_config.entra_connector_client_id, ver="2.0", scp="Animus.Workspace.Read")
+    wrong = rpc("tools/call", args, {"Authorization": f"Bearer {muse}"})["result"]
+    assert "mcp/www_authenticate" in wrong["_meta"]
+    dot = mint(azp=hub_config.entra_dot_client_id, ver="2.0", scp="Animus.Workspace.Read")
+    headers = {"Authorization": f"Bearer {dot}"}
+    assert rpc("tools/call", args, headers)["result"]["isError"]
+    assert client.post("/api/connectors/search", headers=headers, json={"query": "needle"}).status_code == 401
+    with engine.conn:
+        engine.conn.execute(
+            "INSERT INTO connector_workspaces (user_id,client_id,workspace_id) VALUES (?,?,?)",
+            (DEFAULT_USER_ID, hub_config.entra_dot_client_id, allowed),
+        )
+    data = json.loads(rpc("tools/call", args, headers)["result"]["content"][0]["text"])
+    assert [(row["workspace"], row["excerpt"]) for row in data["results"]] == [("Allowed", "needle in Allowed")]
+    fetched = rpc("tools/call", {"name": "fetch", "arguments": {"id": data["results"][0]["id"]}}, headers)
+    assert json.loads(fetched["result"]["content"][0]["text"])["text"] == "needle in Allowed"
+    assert rpc("tools/call", {"name": "remember", "arguments": {}}, headers)["error"]["code"] == -32602
 
 
 def test_entra_code_exchange_uses_certificate_assertion(tmp_path, monkeypatch):

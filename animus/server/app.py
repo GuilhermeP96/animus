@@ -326,6 +326,8 @@ from .admin_routes import router as admin_router  # noqa: E402
 app.include_router(admin_router)
 from .connector_api import router as connector_router  # noqa: E402
 app.include_router(connector_router)
+from .dot_mcp import router as dot_mcp_router  # noqa: E402
+app.include_router(dot_mcp_router)
 from .peer_enrollment import router as enrollment_router, managed_peer_key  # noqa: E402
 app.include_router(enrollment_router)
 

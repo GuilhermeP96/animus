@@ -1,4 +1,4 @@
-"""Delegated, workspace-bound read access for the Muse connector."""
+"""Delegated, workspace-bound read access for personal connectors."""
 
 import json
 from functools import lru_cache
@@ -24,18 +24,19 @@ from .peer_keys import provisioned_peer_ids
 router = APIRouter()
 
 
-def _connector_settings(request: Request):
+def _connector_settings(request: Request, *, dot: bool = False):
     config = get_config()
     if get_instance_id(request) != DEFAULT_INSTANCE_ID:
         raise HTTPException(status_code=404, detail="Connector unavailable")
     try:
         settings = (
             str(UUID(config.entra_tenant_id)), str(UUID(config.entra_client_id)),
-            str(UUID(config.entra_connector_client_id)), str(UUID(config.entra_owner_object_id)),
+            str(UUID(config.entra_dot_client_id if dot else config.entra_connector_client_id)),
+            str(UUID(config.entra_owner_object_id)),
         )
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(status_code=404, detail="Connector unavailable") from None
-    if settings[1] == settings[2]:
+    if settings[1] == settings[2] or (dot and settings[2] == config.entra_connector_client_id.lower()):
         raise HTTPException(status_code=404, detail="Connector requires a separate OAuth client")
     return settings
 
@@ -192,33 +193,66 @@ class ConnectorSearch(BaseModel):
     limit: int = Field(default=10, ge=1, le=20)
 
 
-def _search_for_subject(subject: str, client_id: str, data: ConnectorSearch):
-    engine = get_engine()
-    with engine._lock:
-        user = _active_user(engine.conn, subject)
-        if user:
-            grant = engine.conn.execute(
-                "SELECT workspace_id, workspace_ids FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
-                (user[0], client_id),
-            ).fetchone()
-            if grant:
-                selected = {grant[0]} if grant[1] is None else set(json.loads(grant[1]))
-                available = set(accessible_workspace_ids(engine.conn, user[0], DEFAULT_INSTANCE_ID))
-                allowed = sorted(selected & available)
-                if not allowed:
-                    raise HTTPException(status_code=403, detail="There is no accessible selected workspace")
-                matches = engine.search(data.query, allowed_workspace_ids=allowed, limit=data.limit)
-                return {"results": [{
-                    "id": row["id"], "title": row["title"], "excerpt": row["content"][:2000],
-                    "timestamp": row["timestamp"],
-                } for row in matches]}
+class ConnectorFetch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=128)
+    offset: int = Field(default=0, ge=0, le=2_147_483_647)
+
+
+def _allowed_workspaces(conn, subject: str, client_id: str) -> list[str]:
+    user = _active_user(conn, subject)
+    if user:
+        grant = conn.execute(
+            "SELECT workspace_id, workspace_ids FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
+            (user[0], client_id),
+        ).fetchone()
+        if grant:
+            selected = {grant[0]} if grant[1] is None else set(json.loads(grant[1]))
+            available = set(accessible_workspace_ids(conn, user[0], DEFAULT_INSTANCE_ID))
+            if allowed := sorted(selected & available):
+                return allowed
     raise HTTPException(status_code=403, detail="There is no accessible selected workspace")
 
 
-@router.post("/api/connectors/search")
-async def search_workspace(request: Request, data: ConnectorSearch, response: Response,
-                           authorization: str = Header(default="")):
-    tenant, audience, client_id, _ = _connector_settings(request)
+def _search_for_subject(subject: str, client_id: str, data: ConnectorSearch):
+    engine = get_engine()
+    with engine._lock:
+        allowed = _allowed_workspaces(engine.conn, subject, client_id)
+        rows = engine.search(
+            data.query, allowed_workspace_ids=allowed, limit=data.limit, excerpts_only=True,
+        )
+    for row in rows:
+        excerpt = (row["excerpt"] or "")[:2000]
+        row["excerpt"] = excerpt
+        row["truncated"] = len(excerpt) < row["content_length"] or excerpt.startswith(" … ")
+    return {"results": rows}
+
+
+_MEMORY_PAGE_SIZE = 12_000
+
+
+def _fetch_for_subject(subject: str, client_id: str, data: ConnectorFetch):
+    engine = get_engine()
+    with engine._lock:
+        allowed = _allowed_workspaces(engine.conn, subject, client_id)
+        placeholders = ",".join("?" for _ in allowed)
+        row = engine.conn.execute(
+            f"""SELECT m.id,m.title,m.timestamp,w.name AS workspace,length(m.content) AS content_length,
+                       substr(m.content, ?, ?) AS text
+                FROM memories m JOIN workspaces w ON w.id=m.workspace_id
+                WHERE m.id=? AND m.workspace_id IN ({placeholders})
+                  AND coalesce(json_extract(m.metadata, '$.missing'), 0)=0""",
+            (data.offset + 1, _MEMORY_PAGE_SIZE, data.id, *allowed),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    end = data.offset + _MEMORY_PAGE_SIZE
+    return {**dict(row), "offset": data.offset,
+            "next_offset": end if end < row["content_length"] else None}
+
+
+async def _authorize_connector(request: Request, authorization: str, *, dot: bool = False):
+    tenant, audience, client_id, _ = _connector_settings(request, dot=dot)
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token or len(token) > 16000:
         raise HTTPException(status_code=401, detail="An Entra access token is required",
@@ -232,5 +266,20 @@ async def search_workspace(request: Request, data: ConnectorSearch, response: Re
     except (OIDCError, jwt.PyJWTError, AttributeError, KeyError, TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid Entra connector token",
                             headers={"WWW-Authenticate": "Bearer"}) from None
+    return subject, client_id
+
+
+@router.post("/api/connectors/search")
+async def search_workspace(request: Request, data: ConnectorSearch, response: Response,
+                           authorization: str = Header(default="")):
+    subject, client_id = await _authorize_connector(request, authorization)
     response.headers["Cache-Control"] = "private, no-store"
     return await run_in_threadpool(_search_for_subject, subject, client_id, data)
+
+
+@router.post("/api/connectors/fetch")
+async def fetch_memory(request: Request, data: ConnectorFetch, response: Response,
+                       authorization: str = Header(default="")):
+    subject, client_id = await _authorize_connector(request, authorization)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await run_in_threadpool(_fetch_for_subject, subject, client_id, data)

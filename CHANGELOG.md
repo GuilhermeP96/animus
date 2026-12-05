@@ -4,6 +4,13 @@ All notable changes to **Animus** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.4] - 2026-12-05
+
+- Connectors return matching excerpts and can read the original memory by ID
+  in pages under the selected workspace grant.
+- A separately configured ChatGPT OAuth client can use the read-only Animus
+  MCP search and fetch tools.
+
 ## [0.10.3] - 2026-12-05
 
 - Invited Datano accounts can access their workspaces and authorize peers

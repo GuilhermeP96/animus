@@ -200,6 +200,7 @@ class AnimusConfig(BaseSettings):
     entra_redirect_uri: str = Field(default="", description="Entra ID OIDC redirect URI for the admin panel")
     entra_owner_object_id: str = Field(default="", description="Entra object ID of the legacy memory owner")
     entra_connector_client_id: str = Field(default="", description="Entra app allowed to read a selected workspace")
+    entra_dot_client_id: str = Field(default="", description="Separate Entra app for the read-only Dot MCP")
     directory_provider: str = Field(default="", description="Directory provider: entra | openldap | freeipa | sssd_ad | samba_ad")
     ldap_url: str = Field(default="", description="LDAP(S) URL, e.g. ldaps://ldap.example.com")
     ldap_bind_dn: str = Field(default="", description="LDAP service-account DN (read-only)")
