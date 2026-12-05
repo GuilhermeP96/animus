@@ -24,8 +24,8 @@ from pydantic import BaseModel
 from ..config import AnimusConfig
 from ..indexer.engine import IndexEngine, StatsUnavailable
 from ..multitenant import (
-    DEFAULT_INSTANCE_ID, AccessScope, adopt_legacy_memories, scope_for_node,
-    workspace_for_name,
+    AREA_PRIVATE, DEFAULT_INSTANCE_ID, ROLE_EDITOR, AccessDenied, AccessScope,
+    adopt_legacy_memories, create_area, require_role, scope_for_node, workspace_for_name,
 )
 from ..network.crypto import verify_auth_header
 from ..network.sync import SyncProtocol
@@ -43,6 +43,7 @@ _config: AnimusConfig | None = None
 _engine: IndexEngine | None = None
 _instance_engines: InstanceEngines | None = None
 _connected_peers: dict[str, dict] = {}  # node_id -> presence info
+_instance_peers: dict[str, dict[str, dict]] = {}
 
 # A peer counts as "online" when seen (WS message or HTTP sync) within this
 # window. 3× the default 300s collect interval, so one missed cycle doesn't
@@ -59,7 +60,9 @@ def _note_peer_activity(
     hostname: str = "",
     os_name: str = "",
     os_version: str = "",
-) -> None:
+    instance_id: str = DEFAULT_INSTANCE_ID,
+    user_id: str = "",
+) -> dict:
     """Upsert a presence entry for a peer.
 
     Most peers sync over plain HTTP (``/api/sync/push|pull``) and never open
@@ -67,9 +70,10 @@ def _note_peer_activity(
     clients and the Brotherhood page stayed empty.
     """
     if not node_id:
-        return
+        return {}
     now = datetime.now(timezone.utc).isoformat()
-    info = _connected_peers.get(node_id)
+    peers = _connected_peers if instance_id == DEFAULT_INSTANCE_ID else _instance_peers.setdefault(instance_id, {})
+    info = peers.get(node_id)
     if info is None:
         info = {
             "node_id": node_id,
@@ -77,7 +81,7 @@ def _note_peer_activity(
             "capabilities": [],
             "connected_at": now,
         }
-        _connected_peers[node_id] = info
+        peers[node_id] = info
     if node_name:
         info["node_name"] = node_name
     for key, value in (
@@ -90,6 +94,8 @@ def _note_peer_activity(
             info[key] = value
     info["last_seen"] = now
     info["transport"] = transport
+    info["user_id"] = user_id
+    return info
 
 
 def _peer_is_online(info: dict) -> bool:
@@ -105,14 +111,16 @@ def _peer_is_online(info: dict) -> bool:
     return (datetime.now(timezone.utc) - dt).total_seconds() < _PEER_ONLINE_TTL_SECONDS
 
 
-def _peers_with_status() -> list[dict]:
+def _peers_with_status(instance_id: str = DEFAULT_INSTANCE_ID, user_id: str | None = None) -> list[dict]:
+    peers = _connected_peers if instance_id == DEFAULT_INSTANCE_ID else _instance_peers.get(instance_id, {})
     return [
         {
             **info,
             "display_name": info.get("node_name") or info.get("hostname") or info["node_id"],
             "online": _peer_is_online(info),
         }
-        for info in _connected_peers.values()
+        for info in peers.values()
+        if user_id is None or info.get("user_id") in {"", user_id}
     ]
 
 # ── Rate limiter (in-memory) ──
@@ -316,6 +324,8 @@ app.add_middleware(
 from .admin_routes import router as admin_router  # noqa: E402
 
 app.include_router(admin_router)
+from .connector_api import router as connector_router  # noqa: E402
+app.include_router(connector_router)
 
 
 @app.middleware("http")
@@ -400,7 +410,10 @@ async def verify_peer(request: Request) -> str:
     if metadata.get("node_id") and metadata["node_id"] != node_id:
         raise HTTPException(status_code=403, detail="Authenticated node does not match request body")
     engine = get_engine(instance_id)
-    scope = scope_for_node(engine.conn, node_id, instance_id)
+    try:
+        scope = scope_for_node(engine.conn, node_id, instance_id)
+    except AccessDenied:
+        raise HTTPException(status_code=403, detail="Peer account is unavailable") from None
     request.state.instance_id = instance_id
     request.state.user_id = scope.user_id
     request.state.scope = scope
@@ -421,7 +434,53 @@ def _request_scope(request: Request, engine: IndexEngine) -> AccessScope:
     scope = getattr(request.state, "scope", None)
     if isinstance(scope, AccessScope):
         return scope
-    return AccessScope(allowed_workspace_ids=None)
+    return AccessScope(allowed_workspace_ids=[])
+
+
+def _ingest_peer_memories(engine, scope, node_id, memories, workspace_id=None):
+    """Resolve the writable workspace before copying peer data into the Hub."""
+    if any(memory.source_node != node_id for memory in memories):
+        raise AccessDenied("A peer may only upload its own memories")
+    with engine._lock:
+        if workspace_id:
+            workspace = engine.conn.execute(
+                "SELECT a.id, a.tenant_id FROM workspaces w JOIN areas a ON a.id = w.area_id"
+                " WHERE w.id = ? AND a.instance_id = ?",
+                (workspace_id, scope.instance_id),
+            ).fetchone()
+            if not workspace:
+                raise AccessDenied("This workspace is unavailable")
+            require_role(engine.conn, workspace_id, scope.user_id, ROLE_EDITOR)
+            area_id, tenant_id = workspace
+        else:
+            if not memories:
+                return 0
+            area = engine.conn.execute(
+                "SELECT id, tenant_id FROM areas WHERE kind = ? AND instance_id = ?"
+                " AND owner_user_id = ? ORDER BY created_at, id LIMIT 1",
+                (AREA_PRIVATE, scope.instance_id, scope.user_id),
+            ).fetchone()
+            if area:
+                area_id, tenant_id = area
+            else:
+                tenant_id = "default"
+                area_id = create_area(
+                    engine.conn, instance_id=scope.instance_id, tenant_id=tenant_id,
+                    kind=AREA_PRIVATE, owner_user_id=scope.user_id,
+                )
+        by_workspace = {}
+        for memory in memories:
+            by_workspace.setdefault(memory.workspace or "", []).append(memory)
+        count = 0
+        for name, group in by_workspace.items():
+            target = workspace_id or workspace_for_name(
+                engine.conn, area_id=area_id, name=name, owner_user_id=scope.user_id,
+            )
+            count += engine.index_batch(group, synced=True, scope={
+                "tenant_id": tenant_id, "instance_id": scope.instance_id,
+                "area_id": area_id, "workspace_id": target, "owner_user_id": scope.user_id,
+            })
+        return count
 
 
 # ── Request/Response Models ──
@@ -502,7 +561,7 @@ async def api_version():
             "git+https://github.com/GuilhermeP96/animus.git",
         ),
         "git_ref": os.environ.get("ANIMUS_GIT_REF", "licensing-managment"),
-        "package_url": "/api/peers/package.whl" if latest == __version__ else "",
+        "package_url": "/api/peers/package.whl" if latest == __version__ or _baked_package(latest) else "",
         "notes": os.environ.get("ANIMUS_RELEASE_NOTES", ""),
     }
 
@@ -553,37 +612,14 @@ async def sync_push(request: Request, req: PushRequest, node_id: str = Depends(v
         req.node_id, req.node_name, transport="http",
         node_version=req.node_version, hostname=req.hostname,
         os_name=req.os_name, os_version=req.os_version,
+        instance_id=instance_id, user_id=scope.user_id,
     )
     data = req.model_dump()
     memories, skipped = SyncProtocol.memories_from_push(data)
-    # Hub is the destination — there is nowhere to push these onward,
-    # so mark them synced on ingest to avoid a misleading "Pending" UI.
-    # Memories are filed into the caller's workspaces (by legacy name,
-    # or the explicit workspace_id when the peer sends one).
-    new_count = 0
-    by_workspace: dict[str, list] = {}
-    for mem in memories:
-        by_workspace.setdefault(mem.workspace or "", []).append(mem)
-    for ws_name, group in by_workspace.items():
-        if req.workspace_id:
-            workspace_id = req.workspace_id
-            area_row = engine.conn.execute(
-                "SELECT area_id FROM workspaces WHERE id = ?", (workspace_id,)
-            ).fetchone()
-            area_id = area_row[0] if area_row else "private-default"
-        else:
-            area_id = "private-default"
-            workspace_id = workspace_for_name(
-                engine.conn, area_id=area_id, name=ws_name,
-                owner_user_id=scope.user_id)
-        group_scope = {
-            "tenant_id": "default",
-            "instance_id": instance_id,
-            "area_id": area_id,
-            "workspace_id": workspace_id,
-            "owner_user_id": scope.user_id,
-        }
-        new_count += engine.index_batch(group, synced=True, scope=group_scope)
+    try:
+        new_count = _ingest_peer_memories(engine, scope, node_id, memories, req.workspace_id)
+    except AccessDenied:
+        raise HTTPException(status_code=403, detail="Peer cannot write these memories") from None
 
     logger.info(
         "PUSH from %s (%s): %d memories, %d new, %d skipped",
@@ -616,6 +652,7 @@ async def sync_pull(request: Request, req: PullRequest, node_id: str = Depends(v
         req.node_id, req.node_name, transport="http",
         node_version=req.node_version, hostname=req.hostname,
         os_name=req.os_name, os_version=req.os_version,
+        instance_id=instance_id, user_id=scope.user_id,
     )
 
     conditions: list[str] = []
@@ -685,8 +722,8 @@ async def recent_memories(request: Request, limit: int = 20, node_id: str = Depe
 
 
 @app.get("/api/peers")
-async def list_peers(node_id: str = Depends(verify_peer)):
-    return {"peers": _peers_with_status()}
+async def list_peers(request: Request, node_id: str = Depends(verify_peer)):
+    return {"peers": _peers_with_status(get_instance_id(request), request.state.user_id)}
 
 
 @app.get("/api/peers/update-kit.zip", name="peer_update_kit")
@@ -695,6 +732,8 @@ async def peer_update_kit(
     authenticated_node_id: str = Depends(verify_peer),
 ):
     """Let an authenticated peer download its own install/update/repair kit."""
+    if get_instance_id(request) != DEFAULT_INSTANCE_ID:
+        raise HTTPException(status_code=404, detail="Installer kit is unavailable for this instance")
     from .admin_routes import _installer_response, _safe_peer_value
 
     nid = _safe_peer_value(authenticated_node_id, "peer")
@@ -713,15 +752,13 @@ async def peer_update_package(
     """Serve the exact wheel baked into this Hub image to an authenticated peer."""
     from .. import __version__
 
-    package_dir = Path(os.environ.get("ANIMUS_PACKAGE_DIR", "/opt/animus-packages"))
-    normalized = __version__.replace("-", "_")
-    candidates = sorted(package_dir.glob(f"animus-{normalized}-*.whl"))
-    if not candidates:
+    version = os.environ.get("ANIMUS_PIN_VERSION", __version__)
+    package = _baked_package(version)
+    if not package:
         raise HTTPException(
             status_code=503,
-            detail=f"Hub package for Animus {__version__} is not available",
+            detail=f"Hub package for Animus {version} is not available",
         )
-    package = candidates[-1]
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
     return FileResponse(
         package,
@@ -729,11 +766,20 @@ async def peer_update_package(
         filename=package.name,
         headers={
             "Cache-Control": "private, no-store",
-            "X-Animus-Version": __version__,
+            "X-Animus-Version": version,
             "X-Animus-Package-Filename": package.name,
             "X-Animus-Package-SHA256": digest,
         },
     )
+
+
+def _baked_package(version: str) -> Path | None:
+    if not re.fullmatch(r"[A-Za-z0-9_.+\-]{1,80}", version):
+        return None
+    package_dir = Path(os.environ.get("ANIMUS_PACKAGE_DIR", "/opt/animus-packages"))
+    normalized = version.replace("-", "_")
+    candidates = sorted(package_dir.glob(f"animus-{normalized}-*.whl"))
+    return candidates[-1] if candidates else None
 
 
 # ── WebSocket for realtime sync ──
@@ -769,6 +815,7 @@ async def websocket_sync(ws: WebSocket):
 
     await ws.accept()
     peer_node_id = None
+    presence = None
 
     try:
         # Wait for handshake
@@ -788,8 +835,6 @@ async def websocket_sync(ws: WebSocket):
         if not valid_instance_id(instance_id):
             await ws.close(code=4003, reason="Invalid instance")
             return
-        engine = get_engine(instance_id)
-        scope = scope_for_node(engine.conn, peer_node_id, instance_id)
 
         # Verify auth if configured. The handshake message itself is
         # the signed body, so a stolen header alone can't be replayed
@@ -820,6 +865,8 @@ async def websocket_sync(ws: WebSocket):
                 return
 
         try:
+            engine = get_engine(instance_id)
+            scope = scope_for_node(engine.conn, peer_node_id, instance_id)
             await require_peer_license(
                 peer_node_id,
                 node_name=str(msg.get("node_name") or ""),
@@ -828,16 +875,20 @@ async def websocket_sync(ws: WebSocket):
                 tenant_id=instance_id,
                 user_id=scope.user_id,
             )
+        except AccessDenied:
+            await ws.close(code=4403, reason="Peer account is unavailable")
+            return
         except HTTPException as exc:
             await ws.close(code=4403 if exc.status_code == 403 else 1013, reason=str(exc.detail))
             return
 
-        _note_peer_activity(
+        presence = _note_peer_activity(
             peer_node_id, msg.get("node_name", ""), transport="ws",
             node_version=msg.get("version", ""), hostname=msg.get("hostname", ""),
             os_name=msg.get("os_name", ""), os_version=msg.get("os_version", ""),
+            instance_id=instance_id, user_id=scope.user_id,
         )
-        _connected_peers[peer_node_id]["capabilities"] = msg.get("capabilities", [])
+        presence["capabilities"] = msg.get("capabilities", [])
         logger.info("Peer connected: %s (%s)", peer_node_id, msg.get("node_name"))
 
         await ws.send_text(SyncProtocol.ack("HANDSHAKE", 1))
@@ -849,18 +900,21 @@ async def websocket_sync(ws: WebSocket):
                 await ws.close(code=4003, reason='Peer credential changed')
                 return
             msg = SyncProtocol.parse(raw)
+            try:
+                scope = scope_for_node(engine.conn, peer_node_id, instance_id)
+            except AccessDenied:
+                await ws.close(code=4403, reason="Peer account is unavailable")
+                return
 
             if msg["type"] == "PUSH":
                 memories, _skipped = SyncProtocol.memories_from_push(msg)
-                new_count = engine.index_batch(
-                    memories,
-                    scope={
-                        "tenant_id": "default",
-                        "instance_id": instance_id,
-                        "area_id": "private-default",
-                        "owner_user_id": scope.user_id,
-                    },
-                )
+                try:
+                    new_count = _ingest_peer_memories(
+                        engine, scope, peer_node_id, memories, msg.get("workspace_id"),
+                    )
+                except AccessDenied:
+                    await ws.close(code=4403, reason="Peer cannot write these memories")
+                    return
                 await ws.send_text(SyncProtocol.ack("PUSH", new_count, [m.id for m in memories]))
 
             elif msg["type"] == "PULL":
@@ -892,8 +946,10 @@ async def websocket_sync(ws: WebSocket):
                 await ws.send_text(SyncProtocol.result(results, msg["query"]))
 
             elif msg["type"] == "HEARTBEAT":
-                _connected_peers[peer_node_id]["last_heartbeat"] = datetime.now(timezone.utc).isoformat()
-                _note_peer_activity(peer_node_id, transport="ws")
+                presence["last_heartbeat"] = datetime.now(timezone.utc).isoformat()
+                _note_peer_activity(
+                    peer_node_id, transport="ws", instance_id=instance_id, user_id=scope.user_id,
+                )
 
     except WebSocketDisconnect:
         logger.info("Peer disconnected: %s", peer_node_id)
@@ -903,8 +959,8 @@ async def websocket_sync(ws: WebSocket):
         # Keep the entry — presence now fades via the last_seen TTL, so a
         # peer that falls back to HTTP sync (or briefly drops the WS) still
         # shows up on the Brotherhood page with its last activity.
-        if peer_node_id and peer_node_id in _connected_peers:
-            _connected_peers[peer_node_id]["transport"] = "ws (closed)"
+        if presence:
+            presence["transport"] = "ws (closed)"
 
 
 def create_app(config: AnimusConfig | None = None) -> FastAPI:

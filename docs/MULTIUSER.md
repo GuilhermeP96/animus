@@ -57,13 +57,20 @@ second workspace that references the origin memories by id
 
 ## Identity
 
-- **Entra ID (Microsoft)** — OIDC PKCE auth-code flow for the admin
-  panel (`/login/entra`, callback `/login/entra/callback`), plus a
-  device-code flow for MCP (`animus/server/oidc.py`,
-  `animus/mcp/auth.py`). Group sync via Microsoft Graph
-  (`memberOf` / delta). Configure `entra_tenant_id`,
-  `entra_client_id`, `entra_client_secret`, `entra_redirect_uri`
-  (single-tenant first; set tenant to `common` for multi-tenant).
+- **Entra ID (Microsoft)** — the default Hub accepts its configured Entra
+  owner through OIDC authorization code with PKCE, state and nonce. Use
+  a single-tenant web registration with HTTPS redirect
+  `/login/entra/callback`. Configure `ANIMUS_ENTRA_TENANT_ID`,
+  `ANIMUS_ENTRA_CLIENT_ID`, `ANIMUS_ENTRA_REDIRECT_URI`, and
+  `ANIMUS_ENTRA_OWNER_OBJECT_ID`. Authenticate the web app with
+  `ANIMUS_ENTRA_CLIENT_CERTIFICATE_FILE` and
+  `ANIMUS_ENTRA_CLIENT_PRIVATE_KEY_FILE`, or `ANIMUS_ENTRA_CLIENT_SECRET`.
+  Keep the key outside the repository. The owner is matched using the
+  tenant ID and object ID. An email or alias is display information.
+- The first owner sign-in keeps the internal legacy owner ID. It binds the
+  currently enabled entries in the Hub's per-node registry to that owner,
+  preserving explicit bindings. Peers keep their existing HMAC protocol.
+  A new registered key requires an explicit user binding after the cutover.
 - **Linux AD** — separate connectors in `animus/server/directory.py`:
   OpenLDAP, FreeIPA, SSSD+AD, Samba AD. Configure `directory_provider`,
   `ldap_url`, `ldap_bind_dn`, `ldap_bind_password`, `ldap_base_dn`.
@@ -77,6 +84,23 @@ On hub startup, `adopt_legacy_memories` files pre-multiuser rows into
 real workspaces of the default private area (one workspace per legacy
 `workspace` string). Safe to run again; it only touches rows with
 `workspace_id IS NULL`.
+
+## Muse access
+
+Register the connector as a separate Entra client and configure its
+application ID as `ANIMUS_ENTRA_CONNECTOR_CLIENT_ID`. Expose the delegated
+scope `Animus.Workspace.Read` on the Hub application and use version 2.0
+access tokens. Configure the consumer with the tenant-specific Entra
+authorization/token endpoints and the callback URI supplied by Muse.
+
+After signing in as the owner, open `/admin/connectors` and select one
+workspace. The connector calls `POST /api/connectors/search` with a
+delegated Bearer access token and a JSON body containing `query` and
+an optional `limit` (1–20). The Hub rechecks active membership on each
+call and uses the one stored workspace; the client cannot supply a
+workspace selector in the search request. Selecting **Sem acesso**
+revokes the stored grant. A newly registered Entra user receives no
+workspace grants automatically.
 
 ## What still needs real credentials
 

@@ -69,7 +69,7 @@ class IndexEngine:
     def __init__(self, db_path: Path, *, stats_query_timeout: float | None = None):
         self.db_path = db_path
         self._stats_query_timeout = stats_query_timeout
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._stats_cache: dict | None = None
         self._stats_empty_cached_at = 0.0
@@ -204,6 +204,8 @@ class IndexEngine:
                     # hub/other peers receive note edits without clobbering
                     # a local vault that happens to use the same name/path.
                     authority = "" if not synced else "memories.source_node = excluded.source_node AND "
+                    if scope.get("workspace_id") is not None:
+                        authority += "memories.workspace_id IS excluded.workspace_id AND "
                     cursor = self.conn.execute(
                         f"""INSERT INTO memories
                            (id, type, source_node, source_path, workspace, timestamp,

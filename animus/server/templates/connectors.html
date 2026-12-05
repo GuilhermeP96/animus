@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% set active_page = "connectors" %}
+{% block title %}Conectores{% endblock %}
+{% block breadcrumb %}Conectores{% endblock %}
+{% block content %}
+<h1 class="page-title">Acesso a workspaces</h1>
+<form class="card" id="workspace-form">
+    <div class="card-body">
+        <label for="workspace-select">Workspace de leitura do Eddie</label>
+        <select id="workspace-select" disabled>
+            <option value="">Sem acesso</option>
+        </select>
+        <button class="btn" type="submit" disabled>Salvar seleção</button>
+        <p id="workspace-status" role="status"></p>
+    </div>
+</form>
+<form class="card" id="user-form">
+    <div class="card-body">
+        <label for="entra-user">ID de objeto do usuário no Entra</label>
+        <input id="entra-user" required autocomplete="off" maxlength="36">
+        <button class="btn" type="submit">Adicionar usuário</button>
+        <p id="user-status" role="status"></p>
+    </div>
+</form>
+<script>
+const workspaceForm = document.getElementById('workspace-form');
+const userForm = document.getElementById('user-form');
+const workspaceSelect = document.getElementById('workspace-select');
+const workspaceStatus = document.getElementById('workspace-status');
+const userStatus = document.getElementById('user-status');
+const workspaceUrl = '/admin/api/connectors/workspaces';
+
+async function callApi(url, method = 'GET', data) {
+    const response = await fetch(url, {
+        method,
+        headers: {'Content-Type': 'application/json'},
+        body: data === undefined ? undefined : JSON.stringify(data)
+    });
+    const result = await response.json();
+    if (!response.ok) {
+        throw new Error(typeof result.detail === 'string' ? result.detail : 'Confira os dados informados.');
+    }
+    return result;
+}
+
+callApi(workspaceUrl).then(result => {
+    for (const workspace of result.workspaces) {
+        workspaceSelect.add(new Option(workspace.name, workspace.id));
+    }
+    workspaceSelect.value = result.selected_workspace_id || '';
+    workspaceSelect.disabled = false;
+    workspaceForm.querySelector('button').disabled = false;
+}).catch(error => {
+    workspaceStatus.textContent = error.message;
+});
+
+workspaceForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    try {
+        const selection = await callApi(workspaceUrl, 'PUT', {workspace_id: workspaceSelect.value || null});
+        workspaceStatus.textContent = selection.selected_workspace_id ? 'Acesso de leitura salvo.' : 'Acesso revogado.';
+    } catch (error) {
+        workspaceStatus.textContent = error.message;
+    }
+});
+
+userForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = document.getElementById('entra-user');
+    try {
+        await callApi('/admin/api/entra/users', 'POST', {object_id: input.value.trim()});
+        input.value = '';
+        userStatus.textContent = 'Usuário cadastrado.';
+    } catch (error) {
+        userStatus.textContent = error.message;
+    }
+});
+</script>
+{% endblock %}

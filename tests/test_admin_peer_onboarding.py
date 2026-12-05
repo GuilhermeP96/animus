@@ -45,14 +45,14 @@ def test_peer_onboarding_uses_exact_provisioned_id(admin_client, hub_config, mon
         assert client.request(method, path).status_code == 400
         assert client.request(method, path, params={"node_id": "Peer With.Case"}).status_code == 400
         result = client.request(method, path, params={"node_id": node_id.lower()})
-        assert result.status_code == 404
+        assert result.status_code == 409
         assert "no enabled key" in result.json()["detail"]
         assert "Provisioned nodes:" in result.json()["detail"]
         assert key not in result.text
 
     params = {"node_id": node_id}
     assert client.head(installer, params=params).status_code == 204
-    assert client.head(installer, params={"node_id": "unknown"}).status_code == 404
+    assert client.head(installer, params={"node_id": "unknown"}).status_code == 409
     result = client.post(reveal, params=params)
     assert result.json() == {"secret": key}
     assert result.headers["Cache-Control"] == "no-store"

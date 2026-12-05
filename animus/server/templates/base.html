@@ -672,6 +672,11 @@
                 <a class="nav-item {% if active_page == 'settings' %}active{% endif %}" href="/admin/settings">
                     <span class="nav-icon">⚙️</span> Settings
                 </a>
+                {% if session.user_id == 'default-user' %}
+                <a class="nav-item {% if active_page == 'connectors' %}active{% endif %}" href="/admin/connectors">
+                    Conectores
+                </a>
+                {% endif %}
             </div>
         </nav>
         <div class="sidebar-footer">

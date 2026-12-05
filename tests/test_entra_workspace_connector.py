@@ -1,0 +1,172 @@
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import jwt
+import httpx
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from animus.collector.models import Memory, MemoryType
+from animus.multitenant import (
+    DEFAULT_USER_ID, AccessDenied, adopt_legacy_memories, ensure_multitenant_schema,
+    scope_for_node,
+)
+from animus.server.app import admin_router
+from animus.server import admin_auth, admin_routes, connector_api
+from animus.server.oidc import EntraOIDC, entra_subject
+
+
+@pytest.fixture
+def provisioned_hub(monkeypatch, hub_config, engine, tmp_path):
+    for name in ("Allowed", "Other"):
+        engine.index_memory(Memory(
+            type=MemoryType.USER_NOTE, source_node="enrolled-peer", workspace=name,
+            content=f"needle in {name}",
+        ))
+    ensure_multitenant_schema(engine.conn)
+    assert adopt_legacy_memories(engine.conn) == 2
+
+    hub_config.entra_tenant_id = str(uuid4())
+    hub_config.entra_client_id = str(uuid4())
+    hub_config.entra_owner_object_id = str(uuid4())
+    hub_config.entra_connector_client_id = str(uuid4())
+    hub_config.entra_client_secret = str(uuid4())
+    hub_config.entra_redirect_uri = "https://testserver/login/entra/callback"
+    hub_config.server_peer_keys_file = tmp_path / "fixture-registry.json"
+    monkeypatch.setattr(admin_routes, "provisioned_peer_ids", lambda path: ["enrolled-peer"])
+    monkeypatch.setattr(admin_auth, "_ADMIN_SECRET_RAW", "local-fixture-session-secret")
+    monkeypatch.setattr(admin_auth, "ADMIN_SECRET", str(uuid4()))
+    for module in (admin_routes, connector_api):
+        monkeypatch.setattr(module, "get_config", lambda: hub_config)
+        monkeypatch.setattr(module, "get_engine", lambda: engine)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    jwk["kid"] = "fixture"
+    monkeypatch.setattr(EntraOIDC, "_jwks", lambda self: {"keys": [jwk]})
+    monkeypatch.setattr(EntraOIDC, "_discovery_doc", lambda self: {
+        "authorization_endpoint": "https://login.microsoftonline.com/fixture/authorize",
+    })
+    monkeypatch.setattr(EntraOIDC, "exchange_code", lambda self, code, verifier: {"id_token": code})
+
+    def mint(**claims):
+        from time import time
+        now = int(time())
+        payload = {
+            "oid": hub_config.entra_owner_object_id, "sub": "oidc-subject",
+            "tid": hub_config.entra_tenant_id, "iat": now, "exp": now + 300,
+            "aud": hub_config.entra_client_id,
+            "iss": f"https://login.microsoftonline.com/{hub_config.entra_tenant_id}/v2.0",
+            "preferred_username": "owner@example.test",
+        }
+        payload.update(claims)
+        return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": "fixture"})
+
+    app = FastAPI()
+    app.include_router(admin_router)
+    app.include_router(connector_api.router)
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        yield client, mint
+
+
+def _login(client, mint, *, state_override=None, **claims):
+    started = client.get("/login/entra")
+    assert started.status_code == 302
+    params = parse_qs(urlsplit(started.headers["Location"]).query)
+    claims.setdefault("nonce", params["nonce"][0])
+    return client.get("/login/entra/callback", params={
+        "code": mint(**claims), "state": state_override or params["state"][0],
+    })
+
+
+def test_entra_owner_login_preserves_identity_and_enrolled_peers(provisioned_hub, hub_config, engine):
+    client, mint = provisioned_hub
+    assert _login(client, mint, state_override="wrong").status_code == 400
+    assert _login(client, mint, nonce="wrong").status_code == 401
+    assert _login(client, mint, oid=str(uuid4())).status_code == 403
+    assert client.post("/admin/api/entra/users", json={"object_id": str(uuid4())}).status_code == 401
+    assert _login(client, mint).status_code == 302
+    assert _login(client, mint).status_code == 302
+    subject = entra_subject(hub_config.entra_tenant_id, hub_config.entra_owner_object_id)
+    assert engine.conn.execute("SELECT subject FROM users WHERE id = ?", (DEFAULT_USER_ID,)).fetchone()[0] == subject
+    assert {row[0] for row in engine.conn.execute("SELECT owner_user_id FROM memories")} == {DEFAULT_USER_ID}
+    assert len(scope_for_node(engine.conn, "enrolled-peer").allowed_workspace_ids) == 2
+    with pytest.raises(AccessDenied, match="explicit user binding"):
+        scope_for_node(engine.conn, "newly-provisioned-peer")
+    added = client.post("/admin/api/entra/users", json={"object_id": str(uuid4())})
+    assert added.status_code == 200 and added.json()["user_id"] != DEFAULT_USER_ID
+
+
+def test_connector_requires_delegated_token_and_applies_selected_workspace(
+    provisioned_hub, hub_config,
+):
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    path = "/api/connectors/search"
+    token = mint(azp=hub_config.entra_connector_client_id, ver="2.0", scp="Animus.Workspace.Read")
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.post(path, json={"query": "needle"}).status_code == 401
+    id_headers = {"Authorization": f"Bearer {mint()}"}
+    assert client.post(path, json={"query": "needle"}, headers=id_headers).status_code == 401
+    other_app = mint(azp=str(uuid4()), ver="2.0", scp="Animus.Workspace.Read")
+    assert client.post(path, json={"query": "needle"},
+                       headers={"Authorization": f"Bearer {other_app}"}).status_code == 401
+    assert client.post(path, json={"query": "needle"}, headers=headers).status_code == 403
+    admin = "/admin/api/connectors/workspaces"
+    items = {item["name"]: item["id"] for item in client.get(admin).json()["workspaces"]}
+    assert client.put(admin, json={"workspace_id": items["Allowed"]}).status_code == 200
+    found = client.post(path, json={"query": "needle"}, headers=headers)
+    assert found.status_code == 200
+    assert [entry["excerpt"] for entry in found.json()["results"]] == ["needle in Allowed"]
+    assert client.post(path, json={"query": "needle", "workspace_id": items["Other"]},
+                       headers=headers).status_code == 422
+    assert client.put(admin, json={"workspace_id": items["Other"]}).status_code == 200
+    found = client.post(path, json={"query": "needle"}, headers=headers)
+    assert [entry["excerpt"] for entry in found.json()["results"]] == ["needle in Other"]
+    assert client.put(admin, json={}).status_code == 200
+    assert client.post(path, json={"query": "needle"}, headers=headers).status_code == 403
+
+
+def test_entra_code_exchange_uses_certificate_assertion(tmp_path, monkeypatch):
+    client_id = str(uuid4())
+    tenant_id = str(uuid4())
+    endpoint = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Animus fixture")])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(private_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now).not_valid_after(now + timedelta(days=1)).sign(private_key, hashes.SHA256()))
+    certificate = tmp_path / "fixture.pem"
+    certificate.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key = tmp_path / "fixture.key"
+    key.write_bytes(private_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    oidc = EntraOIDC(tenant_id, client_id, redirect_uri="https://testserver/login/entra/callback",
+                    certificate_file=certificate, private_key_file=key)
+    monkeypatch.setattr(oidc, "_discovery_doc", lambda: {"token_endpoint": endpoint})
+    httpx_client = httpx.Client
+
+    def exchange(request):
+        assert str(request.url) == endpoint
+        payload = parse_qs(request.content.decode())
+        assertion = payload["client_assertion"][0]
+        assert "client_secret" not in payload
+        assert payload["code_verifier"] == ["fixture-verifier"]
+        assert payload["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
+        claims = jwt.decode(assertion, private_key.public_key(), "PS256", audience=endpoint, issuer=client_id)
+        assert claims["sub"] == client_id
+        assert claims["exp"] - claims["iat"] == 300
+        assert "x5t#S256" in jwt.get_unverified_header(assertion)
+        return httpx.Response(200, json={"id_token": "fixture"})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: httpx_client(
+        **kwargs, transport=httpx.MockTransport(exchange),
+    ))
+    assert oidc.exchange_code("fixture-code", "fixture-verifier")["id_token"] == "fixture"

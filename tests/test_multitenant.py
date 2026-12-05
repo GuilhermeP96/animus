@@ -7,6 +7,7 @@ the #13 / #14 fixes.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from fastapi import HTTPException
@@ -235,7 +236,8 @@ class TestLegacyAdoption:
 
 
 class TestIssue13:
-    def test_unknown_node_returns_404_with_provisioned_list(self, hub_config, tmp_path):
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX owner and mode are required by the Hub registry")
+    def test_unknown_node_returns_409_with_provisioned_list(self, hub_config, tmp_path):
         hub_config.server_peer_keys_file = tmp_path / "registry.json"
         secret = "aB3dEf7hJk2mNp5Qr8sTv1wXy4zA6bC9dE0fG3hJk5mN8pQ2rS7tUv0wXyZ1aB4"
         registry = tmp_path / "registry.json"
@@ -246,5 +248,5 @@ class TestIssue13:
         registry.chmod(0o600)  # peer registry must be a private file
         with pytest.raises(HTTPException) as exc:
             _provisioned_peer_secret(hub_config, "no-such-node")
-        assert exc.value.status_code == 404
+        assert exc.value.status_code == 409
         assert "Provisioned nodes: node-1" in exc.value.detail

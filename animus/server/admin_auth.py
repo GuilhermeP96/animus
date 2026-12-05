@@ -107,10 +107,15 @@ def clear_session_cookie(response: Response) -> None:
 
 def get_current_admin(request: Request) -> Optional[AdminSession]:
     """Extract admin session from request cookies."""
+    if not (_ADMIN_SECRET_RAW or _ADMIN_INSECURE):
+        return None
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None
-    return verify_session_token(token)
+    session = verify_session_token(token)
+    if session and session.instance_id == getattr(request.state, "instance_id", "default"):
+        return session
+    return None
 
 
 def require_admin(request: Request) -> AdminSession:

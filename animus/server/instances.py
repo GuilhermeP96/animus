@@ -23,8 +23,8 @@ from ..indexer.engine import IndexEngine
 from ..multitenant import DEFAULT_INSTANCE_ID, ensure_multitenant_schema
 from .peer_keys import _configured_peer_keys
 
-_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_PREFIX_RE = re.compile(r"^/i/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(/.*)?$")
+_INSTANCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_PREFIX_RE = re.compile(r"^/i/([a-z0-9][a-z0-9-]{0,63})(/.*)?$")
 
 
 def valid_instance_id(instance_id: str) -> bool:

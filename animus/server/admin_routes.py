@@ -7,14 +7,21 @@ from .peer_keys import peer_secret, provisioned_peer_ids
 from ..indexer.engine import StatsUnavailable
 
 import io
+import hmac
 import json
 import logging
 import re
+import secrets
 import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import httpx
+import jwt
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
@@ -32,7 +39,7 @@ from .admin_auth import (
     set_session_cookie,
     validate_credentials,
 )
-from .oidc import EntraOIDC, OIDCError, pkce_pair
+from .oidc import EntraOIDC, OIDCError, entra_subject, pkce_pair
 from .app import (
     get_config, get_engine, _connected_peers, _peer_is_online,
     _peers_with_status,
@@ -60,7 +67,9 @@ async def login_page(request: Request):
     session = get_current_admin(request)
     if session:
         return RedirectResponse(url="/admin", status_code=302)
-    return templates.TemplateResponse(request, "login.html", {"error": None, "turnstile":public_config()})
+    return templates.TemplateResponse(request, "login.html", {
+        "error": None, "turnstile": public_config(), "entra_enabled": _entra_available(request),
+    })
 
 
 @router.get('/login-security.js', include_in_schema=False)
@@ -101,62 +110,96 @@ async def logout(request: Request):
 
 # ── Entra ID (OIDC) login ──────────────────────────────────────────
 
+_ENTRA_TRANSACTION = "__Host-animus-entra"
+
+
+def _entra_available(request: Request) -> bool:
+    from . import admin_auth
+
+    if getattr(request.state, "instance_id", "default") != "default":
+        return False
+    try:
+        config = get_config()
+        entra_subject(config.entra_tenant_id, config.entra_owner_object_id)
+        UUID(config.entra_client_id)
+        redirect = urlsplit(config.entra_redirect_uri)
+    except (AssertionError, ValueError):
+        return False
+    return bool(
+        admin_auth._ADMIN_SECRET_RAW and config.server_peer_keys_file
+        and (config.entra_client_secret or (
+            config.entra_client_certificate_file and config.entra_client_private_key_file
+        ))
+        and redirect.scheme == "https" and redirect.hostname and not redirect.username
+        and redirect.path == "/login/entra/callback" and not redirect.query and not redirect.fragment
+    )
+
+
 @router.get("/login/entra", name="admin_login_entra")
 async def login_entra(request: Request):
-    """Start the Entra ID OIDC login (PKCE auth code flow).
-
-    Disabled (404) until ANIMUS_ENTRA_CLIENT_ID is configured.
-    """
-    config = get_config()
-    if not config.entra_client_id:
+    """Begin a single-tenant authorization code flow for the Hub owner."""
+    if not _entra_available(request):
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
-    client = EntraOIDC.from_config(config)
+    client = EntraOIDC.from_config(get_config())
     verifier, challenge = pkce_pair()
-    url = client.authorization_url(state=str(uuid.uuid4()), code_challenge=challenge)
-    response = RedirectResponse(url=url, status_code=302)
-    response.set_cookie("animus_oidc_verifier", verifier, httponly=True,
-                        secure=True, samesite="lax", max_age=600, path="/")
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    try:
+        url = await run_in_threadpool(
+            client.authorization_url, state, challenge, nonce=nonce,
+        )
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise HTTPException(status_code=503, detail="Entra ID is unavailable") from None
+    response = RedirectResponse(url=url, status_code=302, headers={"Cache-Control": "no-store"})
+    response.set_cookie(_ENTRA_TRANSACTION, f"{state}.{nonce}.{verifier}",
+                        httponly=True, secure=True, samesite="lax", max_age=600, path="/")
     return response
 
 
 @router.get("/login/entra/callback", name="admin_login_entra_callback")
 async def login_entra_callback(request: Request, code: str = "",
                                state: str = ""):
-    """OIDC callback: exchange the code, resolve the user, mint a
-    scoped admin session (instance + Entra user id)."""
-    config = get_config()
-    if not config.entra_client_id:
+    """Complete sign-in and bind the configured Entra identity to the legacy owner."""
+    from ..multitenant import AccessDenied, claim_legacy_owner
+
+    if not _entra_available(request):
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
-    verifier = request.cookies.get("animus_oidc_verifier", "")
-    if not code or not verifier:
-        raise HTTPException(status_code=400, detail="Missing authorization code")
+    config = get_config()
+    transaction = request.cookies.get(_ENTRA_TRANSACTION, "").split(".")
+    if (not code or not state.isascii() or len(transaction) != 3
+            or not hmac.compare_digest(transaction[0], state)):
+        raise HTTPException(status_code=400, detail="Invalid Entra sign-in state")
+    _, nonce, verifier = transaction
     client = EntraOIDC.from_config(config)
     try:
-        tokens = client.exchange_code(code, verifier)
-        id_token = tokens.get("id_token", "")
-        if not id_token:
-            raise OIDCError("Entra ID returned no id_token")
-        claims = client.validate_id_token(id_token)
-    except (OIDCError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-    from ..multitenant import ensure_multitenant_schema, get_or_create_user
+        tokens = await run_in_threadpool(client.exchange_code, code, verifier)
+        claims = await run_in_threadpool(client.validate_id_token, tokens["id_token"])
+        if not isinstance(claims.get("nonce"), str) or not hmac.compare_digest(claims["nonce"], nonce):
+            raise OIDCError("Invalid Entra sign-in nonce")
+        subject = entra_subject(claims["tid"], claims["oid"])
+    except (httpx.HTTPError, jwt.PyJWTError, OIDCError, OSError, TypeError, ValueError, KeyError):
+        raise HTTPException(status_code=401, detail="Entra ID sign-in could not be verified") from None
 
-    engine = get_engine()
-    ensure_multitenant_schema(engine.conn)
-    user_id = get_or_create_user(
-        engine.conn,
-        auth_provider="entra",
-        subject=claims.get("oid") or claims.get("sub", ""),
-        email=claims.get("preferred_username") or claims.get("email", ""),
-        display_name=claims.get("name", ""),
-    )
-    instance_id = getattr(request.state, "instance_id", "default")
-    token = create_session_token(
-        claims.get("preferred_username") or user_id,
-        instance_id=instance_id, user_id=user_id)
-    response = RedirectResponse(url="/admin", status_code=302)
+    if subject != entra_subject(config.entra_tenant_id, config.entra_owner_object_id):
+        raise HTTPException(status_code=403, detail="This Entra account is not a Hub administrator")
+
+    email = str(claims.get("preferred_username") or claims.get("email") or "")[:254]
+    try:
+        node_ids = tuple(provisioned_peer_ids(config.server_peer_keys_file))
+        engine = get_engine()
+        with engine._lock:
+            user_id = claim_legacy_owner(
+                engine.conn, subject=subject, email=email, legacy_node_ids=node_ids,
+                display_name=str(claims.get("name") or "")[:200],
+            )
+    except AccessDenied:
+        raise HTTPException(status_code=409, detail="The legacy owner is already assigned") from None
+    except (OSError, ValueError, TypeError):
+        raise HTTPException(status_code=503, detail="The peer registry is unavailable") from None
+    token = create_session_token(email or user_id, user_id=user_id)
+    response = RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
     set_session_cookie(response, token)
-    response.delete_cookie("animus_oidc_verifier", path="/")
+    response.delete_cookie(_ENTRA_TRANSACTION, path="/", secure=True, httponly=True)
     return response
 
 
@@ -1011,8 +1054,6 @@ def _provisioned_peer_secret(config, node_id: str) -> str:
         raise HTTPException(status_code=503, detail="Peer credential registry unavailable. Contact the Hub operator.") from None
     if secret:
         return secret
-    # #13: an unknown Node ID is a not-found, not a conflict — and the
-    # operator gets the provisioned list so the typo is obvious.
     ids = _provisioned_ids(config)
     detail = (
         "This Node ID has no enabled key. Ask the Hub operator to provision or enable it."
@@ -1021,7 +1062,7 @@ def _provisioned_peer_secret(config, node_id: str) -> str:
     )
     if ids:
         detail += " Provisioned nodes: " + ", ".join(ids)
-    raise HTTPException(status_code=404, detail=detail)
+    raise HTTPException(status_code=409, detail=detail)
 
 
 def _installer_response(

@@ -66,8 +66,27 @@ class TestRootAndHealth:
         assert data["status"] == "healthy"
         assert "memories" in data
 
+    def test_peer_can_download_pinned_version_from_newer_hub(self, client, auth_headers, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANIMUS_PIN_VERSION", "0.9.5")
+        monkeypatch.setenv("ANIMUS_PACKAGE_DIR", str(tmp_path))
+        (tmp_path / "animus-0.9.5-py3-none-any.whl").write_bytes(b"fixture-wheel")
+        version = client.get("/api/version").json()
+        assert version["latest"] == "0.9.5"
+        result = client.get(version["package_url"], headers=auth_headers)
+        assert result.status_code == 200
+        assert result.headers["X-Animus-Version"] == "0.9.5"
+        assert result.content == b"fixture-wheel"
+
 
 class TestPushEndpoint:
+    def test_rejects_memory_stamped_with_another_source(self, client, auth_headers):
+        response = client.post("/api/sync/push", json={
+            "node_id": "test-peer-01",
+            "node_name": "fixture",
+            "memories": [{"type": "user_note", "source_node": "other-peer", "content": "fixture"}],
+        }, headers=auth_headers)
+        assert response.status_code == 403
+
     def test_push_memories(self, client, auth_headers):
         payload = {
             "type": "PUSH",
@@ -138,7 +157,8 @@ class TestSearchEndpoint:
             ],
             "timestamp": "2024-01-01T00:00:00Z",
         }
-        client.post("/api/sync/push", json=push_payload, headers=auth_headers)
+        pushed = client.post("/api/sync/push", json=push_payload, headers={"X-Animus-Node": "peer-02"})
+        assert pushed.status_code == 200
 
         # Search
         search_payload = {"query": "FastAPI async", "limit": 5}
@@ -193,7 +213,7 @@ class TestObsidianAdmin:
             }],
             "timestamp": "2026-09-11T00:00:00Z",
         }
-        response = client.post("/api/sync/push", json=payload, headers=auth_headers)
+        response = client.post("/api/sync/push", json=payload, headers={"X-Animus-Node": "obsidian-peer"})
         assert response.status_code == 200
 
     def test_obsidian_page_and_read_only_apis(self, client, auth_headers):

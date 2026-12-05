@@ -183,6 +183,12 @@ CREATE TABLE IF NOT EXISTS node_users (
     user_id TEXT NOT NULL,
     PRIMARY KEY (instance_id, node_id)
 );
+CREATE TABLE IF NOT EXISTS connector_workspaces (
+    user_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, client_id)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     at TEXT NOT NULL,
@@ -295,6 +301,36 @@ def create_user(conn: sqlite3.Connection, *, subject: str = "", email: str = "",
     )
     conn.commit()
     return user_id
+
+
+def claim_legacy_owner(conn: sqlite3.Connection, *, subject: str,
+                       email: str = "", display_name: str = "",
+                       legacy_node_ids: tuple[str, ...] = ()) -> str:
+    """Bind the existing owner ID to Entra without moving memories or peers."""
+    with conn:
+        unclaimed = conn.execute(
+            "SELECT 1 FROM users WHERE id = ? AND auth_provider = 'local' AND subject = ''",
+            (DEFAULT_USER_ID,),
+        ).fetchone()
+        updated = conn.execute(
+            "UPDATE users SET auth_provider = ?, subject = ?, external_id = ?,"
+            " email = ?, display_name = ?"
+            " WHERE id = ? AND disabled_at IS NULL AND ("
+            " (auth_provider = 'local' AND subject = '') OR"
+            " (auth_provider = ? AND subject = ?))"
+            " AND NOT EXISTS (SELECT 1 FROM users"
+            " WHERE auth_provider = ? AND subject = ? AND id != ?)",
+            (AUTH_ENTRA_OIDC, subject, subject, email, display_name, DEFAULT_USER_ID,
+             AUTH_ENTRA_OIDC, subject, AUTH_ENTRA_OIDC, subject, DEFAULT_USER_ID),
+        )
+        if updated.rowcount != 1:
+            raise AccessDenied("Legacy ownership is already assigned or disabled")
+        if unclaimed:
+            conn.executemany(
+                "INSERT OR IGNORE INTO node_users (instance_id, node_id, user_id) VALUES (?, ?, ?)",
+                [(DEFAULT_INSTANCE_ID, node_id, DEFAULT_USER_ID) for node_id in legacy_node_ids],
+            )
+    return DEFAULT_USER_ID
 
 
 def get_or_create_user(conn: sqlite3.Connection, *, auth_provider: str,
@@ -492,7 +528,9 @@ def accessible_workspace_ids(conn: sqlite3.Connection, user_id: str,
                ON ug.provider = gm.provider
                AND ug.group_external_id = gm.group_external_id
                AND ug.user_id = ?
-             WHERE wm.user_id IS NOT NULL OR ug.user_id IS NOT NULL"""
+             WHERE (wm.user_id IS NOT NULL OR ug.user_id IS NOT NULL)
+               AND (a.kind != 'private' OR w.owner_user_id = ?)"""
+    params.append(user_id)
     params.append(user_id)
     if instance_id is not None:
         sql += " AND a.instance_id = ?"
@@ -677,7 +715,7 @@ def adopt_legacy_memories(conn: sqlite3.Connection,
                 owner_user_id=owner_user_id)
         cur = conn.execute(
             "UPDATE memories SET workspace_id = ?, area_id = ?, owner_user_id = ?"
-            " WHERE workspace_id IS NULL AND workspace = ?",
+            " WHERE workspace_id IS NULL AND workspace IS ?",
             (workspace_id, DEFAULT_AREA_ID, owner_user_id, name),
         )
         adopted += cur.rowcount
@@ -747,7 +785,13 @@ def scope_for_node(conn: sqlite3.Connection, node_id: str,
     the hub's pre-multiuser content lives in the default area)."""
     user_id = user_for_node(conn, instance_id=instance_id, node_id=node_id)
     if user_id is None:
+        if conn.execute("SELECT 1 FROM users WHERE id = ? AND auth_provider = ?",
+                        (DEFAULT_USER_ID, AUTH_ENTRA_OIDC)).fetchone():
+            raise AccessDenied("Peer requires an explicit user binding")
         user_id = DEFAULT_USER_ID
+    if not conn.execute("SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL",
+                        (user_id,)).fetchone():
+        raise AccessDenied("Peer account is unavailable")
     scope = scope_for_user(conn, user_id, instance_id)
     scope.legacy_node_id = node_id
     return scope

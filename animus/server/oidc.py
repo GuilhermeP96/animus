@@ -23,10 +23,13 @@ import json
 import os
 import secrets
 import time
-from typing import Any
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 
 LOGIN_HOST = "login.microsoftonline.com"
 GRAPH_HOST = "graph.microsoft.com"
@@ -47,29 +50,39 @@ class OIDCError(RuntimeError):
     """Raised when an Entra ID OIDC step fails (discovery, token, validation)."""
 
 
+def entra_subject(tenant_id: str, object_id: str) -> str:
+    """Canonical identity key for a tenant's immutable user object."""
+    return f"{UUID(tenant_id)}:{UUID(object_id)}"
+
+
 class EntraOIDC:
     """Minimal Entra ID OIDC client (single-tenant default)."""
 
     def __init__(self, tenant_id: str, client_id: str,
-                 client_secret: str = "", redirect_uri: str = ""):
+                 client_secret: str = "", redirect_uri: str = "", *,
+                 certificate_file: Path | None = None, private_key_file: Path | None = None):
         if not tenant_id or not client_id:
             raise ValueError("Entra OIDC needs ANIMUS_ENTRA_TENANT_ID and ANIMUS_ENTRA_CLIENT_ID")
         self.tenant_id = tenant_id
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
+        self.certificate_file = certificate_file
+        self.private_key_file = private_key_file
         self._discovery: dict | None = None
-        self._jwks: dict | None = None
+        self._jwks_cache: dict | None = None
         self._jwks_at: float = 0.0
 
     @classmethod
     def from_config(cls, config) -> "EntraOIDC":
         """Build from :class:`animus.config.AnimusConfig` fields."""
         return cls(
-            tenant_id=config.entra_tenant_id or "common",
+            tenant_id=str(UUID(config.entra_tenant_id)),
             client_id=config.entra_client_id,
             client_secret=config.entra_client_secret,
             redirect_uri=config.entra_redirect_uri,
+            certificate_file=config.entra_client_certificate_file,
+            private_key_file=config.entra_client_private_key_file,
         )
 
     @classmethod
@@ -96,14 +109,14 @@ class EntraOIDC:
         return self._discovery
 
     def _jwks(self) -> dict:
-        if self._jwks is None or time.time() - self._jwks_at > 3600:
+        if self._jwks_cache is None or time.time() - self._jwks_at > 3600:
             jwks_uri = self._discovery_doc()["jwks_uri"]
             with httpx.Client(timeout=10.0) as client:
-                self._jwks = client.get(jwks_uri).raise_for_status().json()
+                self._jwks_cache = client.get(jwks_uri).raise_for_status().json()
             self._jwks_at = time.time()
-        return self._jwks
+        return self._jwks_cache
 
-    def authorization_url(self, state: str, code_challenge: str,
+    def authorization_url(self, state: str, code_challenge: str, *, nonce: str,
                           scope: str = "openid profile email") -> str:
         doc = self._discovery_doc()
         from urllib.parse import urlencode
@@ -114,6 +127,7 @@ class EntraOIDC:
             "redirect_uri": self.redirect_uri,
             "scope": scope,
             "state": state,
+            "nonce": nonce,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
         }
@@ -121,29 +135,56 @@ class EntraOIDC:
 
     def exchange_code(self, code: str, code_verifier: str) -> dict:
         doc = self._discovery_doc()
+        endpoint = doc["token_endpoint"]
         data = {
             "client_id": self.client_id,
-            "client_secret": self.client_secret,
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": self.redirect_uri,
             "code_verifier": code_verifier,
         }
+        if self.certificate_file and self.private_key_file:
+            cert = x509.load_pem_x509_certificate(self.certificate_file.read_bytes())
+            now = int(time.time())
+            assertion = jwt.encode(
+                {"aud": endpoint, "iss": self.client_id, "sub": self.client_id,
+                 "jti": str(uuid4()), "iat": now, "nbf": now, "exp": now + 300},
+                self.private_key_file.read_bytes(),
+                algorithm="PS256", headers={"x5t#S256": _b64url(cert.fingerprint(hashes.SHA256()))},
+            )
+            data["client_assertion"] = assertion
+            data["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        else:
+            data["client_secret"] = self.client_secret
         with httpx.Client(timeout=10.0) as client:
-            resp = client.post(doc["token_endpoint"], data=data)
+            resp = client.post(endpoint, data=data)
             resp.raise_for_status()
             return resp.json()
 
     def validate_id_token(self, id_token: str) -> dict:
         """Validate signature (RS256, tenant JWKS), issuer and audience.
         Returns the claims (``sub``, ``tid``, ``preferred_username``, ...)."""
-        header = jwt.get_unverified_header(id_token)
+        return self._validate_token(id_token)
+
+    def validate_connector_token(self, token: str, client_id: str) -> str:
+        claims = self._validate_token(token)
+        if (
+            claims.get("ver") != "2.0"
+            or claims.get("azp") != client_id
+            or "Animus.Workspace.Read" not in claims.get("scp", "").split()
+            or claims.get("tid") != self.tenant_id
+        ):
+            raise OIDCError("Invalid connector token")
+        return entra_subject(claims["tid"], claims["oid"])
+
+    def _validate_token(self, token: str) -> dict:
+        header = jwt.get_unverified_header(token)
         key = next((k for k in self._jwks()["keys"] if k["kid"] == header.get("kid")), None)
         if key is None:
             raise ValueError("unknown signing key for Entra ID token")
         public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
         return jwt.decode(
-            id_token,
+            token,
             public_key,
             algorithms=["RS256"],
             audience=self.client_id,
