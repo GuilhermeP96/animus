@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
+from ..collector.models import CONNECTOR_SOURCE_PREFIX
 from ..config import AnimusConfig
 from ..indexer.engine import IndexEngine, StatsUnavailable
 from ..multitenant import (
@@ -450,7 +451,7 @@ def _request_scope(request: Request, engine: IndexEngine) -> AccessScope:
 
 def _ingest_peer_memories(engine, scope, node_id, memories, workspace_id=None):
     """Resolve the writable workspace before copying peer data into the Hub."""
-    if any(memory.source_node != node_id for memory in memories):
+    if node_id.startswith(CONNECTOR_SOURCE_PREFIX) or any(memory.source_node != node_id for memory in memories):
         raise AccessDenied("A peer may only upload its own memories")
     with engine._lock:
         if workspace_id:

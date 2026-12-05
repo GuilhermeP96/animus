@@ -166,12 +166,13 @@ class EntraOIDC:
         Returns the claims (``sub``, ``tid``, ``preferred_username``, ...)."""
         return self._validate_token(id_token)
 
-    def validate_connector_token(self, token: str, client_id: str) -> str:
+    def validate_connector_token(self, token: str, client_id: str,
+                                 scope: str = "Animus.Workspace.Read") -> str:
         claims = self._validate_token(token)
         if (
             claims.get("ver") != "2.0"
             or claims.get("azp") != client_id
-            or "Animus.Workspace.Read" not in claims.get("scp", "").split()
+            or scope not in claims.get("scp", "").split()
             or claims.get("tid") != self.tenant_id
         ):
             raise OIDCError("Invalid connector token")

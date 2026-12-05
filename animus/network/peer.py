@@ -187,7 +187,7 @@ class AnimusPeer:
                     memories, _skipped = SyncProtocol.memories_from_push(data)
                     # These records already exist on the hub. Preserve remote
                     # update authority and do not enqueue them for upload again.
-                    new_count = self.engine.index_batch(memories, synced=True)
+                    new_count = self.engine.index_batch(memories, synced=True, from_hub=True)
                     logger.info("Pulled %d memories, %d new", len(memories), new_count)
                     return new_count
                 self.status.connection(False)

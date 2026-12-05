@@ -1,6 +1,8 @@
-"""Delegated, workspace-bound read access for personal connectors."""
+"""Delegated, workspace-bound access for personal connectors."""
 
+import hashlib
 import json
+from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID
 
@@ -11,9 +13,12 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from ..collector.models import CONNECTOR_SOURCE_PREFIX, Memory, MemoryType
+from ..indexer.parser import extract_tags
 from ..multitenant import (
-    AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, DEFAULT_USER_ID, accessible_workspace_ids,
-    bind_node, get_or_create_user, log_audit, user_for_node,
+    AREA_PRIVATE, AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, DEFAULT_USER_ID, ROLE_EDITOR,
+    AccessDenied, accessible_workspace_ids, bind_node, get_or_create_user, log_audit,
+    require_role, user_for_node,
 )
 from .admin_auth import AdminSession, require_admin
 from .admin_routes import templates
@@ -22,6 +27,8 @@ from .oidc import EntraOIDC, OIDCError, entra_subject
 from .peer_keys import provisioned_peer_ids
 
 router = APIRouter()
+READ_SCOPE = "Animus.Workspace.Read"
+WRITE_SCOPE = "Animus.Workspace.Write"
 
 
 def _connector_settings(request: Request, *, dot: bool = False):
@@ -199,6 +206,16 @@ class ConnectorFetch(BaseModel):
     offset: int = Field(default=0, ge=0, le=2_147_483_647)
 
 
+class ConnectorSync(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    external_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                             description="Stable key assigned by this connector")
+    expected_revision: int = Field(ge=0, le=2_147_483_647,
+                                   description="Zero to create, current revision to edit")
+    title: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=12_000)
+
+
 def _allowed_workspaces(conn, subject: str, client_id: str) -> list[str]:
     user = _active_user(conn, subject)
     if user:
@@ -251,7 +268,83 @@ def _fetch_for_subject(subject: str, client_id: str, data: ConnectorFetch):
             "next_offset": end if end < row["content_length"] else None}
 
 
-async def _authorize_connector(request: Request, authorization: str, *, dot: bool = False):
+def _sync_for_subject(subject: str, client_id: str, data: ConnectorSync):
+    workspace_id = get_config().connector_write_workspace_id
+    if not workspace_id:
+        raise HTTPException(status_code=404, detail="Connector writes are unavailable")
+    if not data.title.strip() or not data.text.strip() or "\x00" in data.title + data.text:
+        raise HTTPException(status_code=422, detail="A title and valid memory text are required")
+    try:
+        data.title.encode("utf-8")
+        data.text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=422, detail="Invalid Unicode in memory") from None
+
+    engine = get_engine()
+    conn = engine.conn
+    with engine._lock, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if workspace_id not in _allowed_workspaces(conn, subject, client_id):
+            raise HTTPException(status_code=403, detail="Connector cannot write in the selected workspace")
+        user_id = _active_user(conn, subject)[0]
+        try:
+            require_role(conn, workspace_id, user_id, ROLE_EDITOR)
+        except AccessDenied:
+            raise HTTPException(status_code=403, detail="Workspace editor access is required") from None
+        workspace = conn.execute(
+            """SELECT w.name, a.id, a.tenant_id FROM workspaces w JOIN areas a ON a.id=w.area_id
+               WHERE w.id=? AND a.instance_id=? AND a.kind=? AND w.owner_user_id=?""",
+            (workspace_id, DEFAULT_INSTANCE_ID, AREA_PRIVATE, user_id),
+        ).fetchone()
+        if workspace is None:
+            raise HTTPException(status_code=403, detail="An owned private workspace is required")
+
+        source = CONNECTOR_SOURCE_PREFIX + client_id
+        identity = json.dumps([source, user_id, workspace_id, data.external_id])
+        memory_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
+        prior = conn.execute(
+            """SELECT source_node, owner_user_id, workspace_id, source_path, type,
+                      sequence, title, content FROM memories WHERE id=?""", (memory_id,),
+        ).fetchone()
+        if prior and tuple(prior)[:5] != (
+            source, user_id, workspace_id, data.external_id, MemoryType.USER_NOTE.value,
+        ):
+            raise HTTPException(status_code=409, detail="Memory identifier conflict")
+
+        revision = prior["sequence"] if prior else 0
+        if prior and prior["title"] == data.title and prior["content"] == data.text:
+            return {"id": memory_id, "revision": revision, "workspace": workspace["name"]}
+        if revision != data.expected_revision or revision >= 2_147_483_647:
+            raise HTTPException(status_code=409, detail={"message": "Revision conflict", "revision": revision})
+
+        revision += 1
+        stamp = datetime.now(timezone.utc)
+        memory = Memory(id=memory_id, type=MemoryType.USER_NOTE, source_node=source,
+                        source_path=data.external_id, workspace=workspace["name"],
+                        timestamp=stamp, title=data.title, content=data.text, sequence=revision)
+        tags = json.dumps(sorted(extract_tags(memory)))
+        if prior:
+            conn.execute(
+                "UPDATE memories SET timestamp=?, title=?, content=?, tags=?, sequence=? WHERE id=?",
+                (stamp.isoformat(), data.title, data.text, tags, revision, memory_id),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO memories (id, type, source_node, source_path, workspace, timestamp,
+                   title, content, tags, sequence, synced, tenant_id, instance_id, area_id,
+                   workspace_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)""",
+                (memory_id, memory.type.value, source, data.external_id, workspace["name"],
+                 stamp.isoformat(), data.title, data.text, tags, revision, workspace["tenant_id"],
+                 DEFAULT_INSTANCE_ID, workspace["id"], workspace_id, user_id),
+            )
+        log_audit(conn, user_id, "connector.memory.sync", workspace_id, workspace["id"],
+                  json.dumps({"id": memory_id, "client_id": client_id, "revision": revision}))
+        engine._stats_generation += 1
+    return {"id": memory_id, "revision": revision, "workspace": workspace["name"]}
+
+
+async def _authorize_connector(request: Request, authorization: str, *, dot: bool = False,
+                               scope: str = READ_SCOPE):
     tenant, audience, client_id, _ = _connector_settings(request, dot=dot)
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token or len(token) > 16000:
@@ -259,7 +352,7 @@ async def _authorize_connector(request: Request, authorization: str, *, dot: boo
                             headers={"WWW-Authenticate": "Bearer"})
     try:
         subject = await run_in_threadpool(
-            _verifier(tenant, audience).validate_connector_token, token, client_id,
+            _verifier(tenant, audience).validate_connector_token, token, client_id, scope,
         )
     except httpx.HTTPError:
         raise HTTPException(status_code=503, detail="Entra ID is unavailable") from None
@@ -283,3 +376,11 @@ async def fetch_memory(request: Request, data: ConnectorFetch, response: Respons
     subject, client_id = await _authorize_connector(request, authorization)
     response.headers["Cache-Control"] = "private, no-store"
     return await run_in_threadpool(_fetch_for_subject, subject, client_id, data)
+
+
+@router.post("/api/connectors/sync")
+async def sync_connector_memory(request: Request, data: ConnectorSync, response: Response,
+                                authorization: str = Header(default="")):
+    auth = await _authorize_connector(request, authorization, scope=WRITE_SCOPE)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await run_in_threadpool(_sync_for_subject, *auth, data)

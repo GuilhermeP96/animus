@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ..collector.models import Memory, MemoryType
+from ..collector.models import CONNECTOR_SOURCE_PREFIX, Memory, MemoryType
 from .parser import extract_searchable_text, extract_tags
 
 logger = logging.getLogger("animus.indexer")
@@ -167,7 +167,7 @@ class IndexEngine:
         ensure_multitenant_schema(self.conn)
 
     def index_memory(self, memory: Memory, *, synced: bool = False,
-                     scope: dict | None = None) -> bool:
+                     scope: dict | None = None, from_hub: bool = False) -> bool:
         """Index a single memory. Returns True if new, False if duplicate.
 
         Pass ``synced=True`` when the memory was received from a peer (i.e.
@@ -182,7 +182,11 @@ class IndexEngine:
         # Auto-extract tags
         memory.tags = extract_tags(memory)
         # Clean content for search
-        searchable = extract_searchable_text(memory)
+        connector_projection = (
+            from_hub and synced and memory.type == MemoryType.USER_NOTE
+            and memory.source_node.startswith(CONNECTOR_SOURCE_PREFIX)
+        )
+        searchable = memory.content if connector_projection else extract_searchable_text(memory)
 
         metadata_json = json.dumps(memory.metadata, default=str)
         tags_json = json.dumps(sorted(memory.tags))
@@ -249,6 +253,22 @@ class IndexEngine:
                             *scope_values,
                         ),
                     )
+                elif connector_projection:
+                    cursor = self.conn.execute(
+                        """INSERT INTO memories (id, type, source_node, source_path, workspace,
+                           timestamp, title, content, metadata, tags, sequence, synced)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                           ON CONFLICT(id) DO UPDATE SET timestamp=excluded.timestamp,
+                             title=excluded.title, content=excluded.content, tags=excluded.tags,
+                             sequence=excluded.sequence
+                           WHERE memories.synced=1 AND memories.type=excluded.type
+                             AND memories.source_node=excluded.source_node
+                             AND memories.source_path=excluded.source_path
+                             AND memories.sequence < excluded.sequence""",
+                        (memory.id, memory.type.value, memory.source_node, memory.source_path,
+                         memory.workspace, memory.timestamp.isoformat(), memory.title, searchable,
+                         metadata_json, tags_json, memory.sequence),
+                    )
                 else:
                     cursor = self.conn.execute(
                         """INSERT OR IGNORE INTO memories
@@ -273,7 +293,7 @@ class IndexEngine:
                 return False
 
     def index_batch(self, memories: list[Memory], *, synced: bool = False,
-                    scope: dict | None = None) -> int:
+                    scope: dict | None = None, from_hub: bool = False) -> int:
         """Index a batch of memories. Returns count of new memories.
 
         Pass ``synced=True`` on the hub-side ingest path so received
@@ -281,7 +301,7 @@ class IndexEngine:
         """
         new_count = 0
         for mem in memories:
-            if self.index_memory(mem, synced=synced, scope=scope):
+            if self.index_memory(mem, synced=synced, scope=scope, from_hub=from_hub):
                 new_count += 1
         return new_count
 

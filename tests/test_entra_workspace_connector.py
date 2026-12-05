@@ -13,11 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from animus.collector.models import Memory, MemoryType
+from animus.indexer.engine import IndexEngine
 from animus.multitenant import (
     AREA_PRIVATE, DEFAULT_AREA_ID, DEFAULT_INSTANCE_ID, DEFAULT_USER_ID, AccessDenied,
     adopt_legacy_memories, bind_node, create_area, create_workspace, ensure_multitenant_schema,
-    remove_member, scope_for_node,
+    add_member, remove_member, scope_for_node,
 )
+from animus.network.sync import SyncProtocol
 from animus.server.app import admin_router
 from animus.server import admin_auth, admin_routes, connector_api, peer_enrollment
 from animus.server import dot_mcp
@@ -253,6 +255,89 @@ def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned
     fetched = rpc("tools/call", {"name": "fetch", "arguments": {"id": data["results"][0]["id"]}}, headers)
     assert json.loads(fetched["result"]["content"][0]["text"])["text"] == "needle in Allowed"
     assert rpc("tools/call", {"name": "remember", "arguments": {}}, headers)["error"]["code"] == -32602
+
+
+def test_connector_memory_sync_is_origin_scoped_and_reaches_updated_peers(
+    provisioned_hub, hub_config, engine, tmp_path,
+):
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    admin = "/admin/api/connectors/workspaces"
+    choices = {item["name"]: item["id"] for item in client.get(admin).json()["workspaces"]}
+    workspace = choices["Allowed"]
+    hub_config.connector_write_workspace_id = workspace
+    assert client.put(admin, json={"workspace_id": workspace}).status_code == 200
+    with engine.conn:
+        engine.conn.execute(
+            "INSERT INTO connector_workspaces (user_id,client_id,workspace_id) VALUES (?,?,?)",
+            (DEFAULT_USER_ID, hub_config.entra_dot_client_id, workspace),
+        )
+
+    def bearer(app, scope):
+        return {"Authorization": f"Bearer {mint(azp=app, ver='2.0', scp=scope)}"}
+
+    muse_app = hub_config.entra_connector_client_id
+    dot_app = hub_config.entra_dot_client_id
+    read = "Animus.Workspace.Read"
+    write = "Animus.Workspace.Write"
+    muse = bearer(muse_app, f"{read} {write}")
+    dot = bearer(dot_app, f"{read} {write}")
+    sync = "/api/connectors/sync"
+    note = {"external_id": "shared-key", "expected_revision": 0,
+            "title": "Qualification", "text": "# Note\n\n**first**   \n"}
+    assert client.post(sync, headers=bearer(muse_app, read), json=note).status_code == 401
+    assert client.post(sync, headers=dot, json=note).status_code == 401
+    assert client.post(sync, headers=muse, json={**note, "workspace_id": choices["Other"]}).status_code == 422
+    created = client.post(sync, headers=muse, json=note)
+    assert created.status_code == 200
+    own = created.json()
+    assert own["revision"] == 1
+    assert client.post(sync, headers=muse, json=note).json() == own
+
+    def project(peer):
+        row = engine.conn.execute("SELECT * FROM memories WHERE id=?", (own["id"],)).fetchone()
+        memories, skipped = SyncProtocol.memories_from_push({"memories": [dict(row)]})
+        assert skipped == 0
+        return peer.index_batch(memories, synced=True, from_hub=True), memories[0]
+
+    peer = IndexEngine(tmp_path / "connector-peer.db")
+    try:
+        count, older = project(peer)
+        assert count == 1
+        edit = {**note, "expected_revision": 1, "text": "# Note\n\n**edited**   \n"}
+        saved = client.post(sync, headers=muse, json=edit).json()
+        assert saved == {**own, "revision": 2}
+        assert project(peer)[0] == 1
+        assert not peer.index_memory(older, synced=True, from_hub=True)
+        assert tuple(peer.conn.execute(
+            "SELECT content, sequence, synced FROM memories WHERE id=?", (own["id"],)
+        ).fetchone()) == (edit["text"], 2, 1)
+    finally:
+        peer.close()
+    assert client.post(sync, headers=muse, json=edit).json() == saved
+    assert client.post(sync, headers=muse, json=note).status_code == 409
+    fetched = client.post("/api/connectors/fetch", headers=muse, json={"id": own["id"]})
+    assert fetched.json()["text"] == edit["text"]
+
+    def dot_sync(headers, data):
+        return client.post("/mcp/dot", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "sync_memory", "arguments": data},
+        }).json()["result"]
+
+    assert "mcp/www_authenticate" in dot_sync(bearer(dot_app, read), note)["_meta"]
+    assert dot_sync(dot, edit)["isError"]
+    separate = json.loads(dot_sync(dot, note)["content"][0]["text"])
+    assert separate["id"] != own["id"]
+    assert json.loads(dot_sync(dot, edit)["content"][0]["text"])["revision"] == 2
+    assert engine.conn.execute(
+        "SELECT count(*) FROM memories WHERE source_path=?", (note["external_id"],)
+    ).fetchone()[0] == 2
+    hub_config.connector_write_workspace_id = choices["Other"]
+    assert client.post(sync, headers=muse, json=edit).status_code == 403
+    hub_config.connector_write_workspace_id = workspace
+    add_member(engine.conn, workspace_id=workspace, user_id=DEFAULT_USER_ID, role="viewer")
+    assert client.post(sync, headers=muse, json=edit).status_code == 403
 
 
 def test_entra_code_exchange_uses_certificate_assertion(tmp_path, monkeypatch):

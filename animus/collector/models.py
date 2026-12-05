@@ -10,6 +10,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator
 
 _MAX_CONTENT_SIZE = 512 * 1024  # 512 KB
+CONNECTOR_SOURCE_PREFIX = "connector:"
 
 
 class MemoryType(str, Enum):

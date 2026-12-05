@@ -1,4 +1,4 @@
-"""Stateless Streamable HTTP MCP for the private, read-only ChatGPT connector."""
+"""Stateless Streamable HTTP MCP for the private ChatGPT connector."""
 
 import json
 from urllib.parse import quote, urlsplit
@@ -10,8 +10,9 @@ from starlette.concurrency import run_in_threadpool
 
 from .app import get_config
 from .connector_api import (
-    ConnectorFetch, ConnectorSearch, _authorize_connector, _connector_settings,
-    _fetch_for_subject, _search_for_subject,
+    READ_SCOPE, WRITE_SCOPE, ConnectorFetch, ConnectorSearch, ConnectorSync,
+    _authorize_connector, _connector_settings, _fetch_for_subject, _search_for_subject,
+    _sync_for_subject,
 )
 
 router = APIRouter()
@@ -22,10 +23,13 @@ _ALLOWED_ORIGINS = {"https://chatgpt.com", "https://www.chatgpt.com"}
 _NO_STORE = {"Cache-Control": "private, no-store"}
 _TOOLS = {
     "search": (ConnectorSearch, _search_for_subject,
-               "Find short matching excerpts in authorized Animus workspaces."),
+               "Find short matching excerpts in authorized Animus workspaces.", READ_SCOPE),
     "fetch": (ConnectorFetch, _fetch_for_subject,
-              "Read original memory text by ID. Continue with next_offset when supplied."),
+              "Read original memory text by ID. Continue with next_offset when supplied.", READ_SCOPE),
 }
+_SYNC_TOOL = (ConnectorSync, _sync_for_subject,
+              "Create or edit this connector's own memory in the assigned Animus workspace."
+              " Reuse the external ID and the last saved revision for edits.", WRITE_SCOPE)
 
 
 def _resource(request: Request) -> tuple[str, str, str]:
@@ -33,17 +37,20 @@ def _resource(request: Request) -> tuple[str, str, str]:
     url = urlsplit(get_config().entra_redirect_uri)
     if url.scheme != "https" or not url.hostname or url.username or url.password:
         raise HTTPException(status_code=404, detail="Connector unavailable")
-    return f"https://{url.netloc}", tenant, f"api://{audience}/Animus.Workspace.Read"
+    return f"https://{url.netloc}", tenant, f"api://{audience}"
 
 
 @router.get("/.well-known/oauth-protected-resource")
 @router.get(_METADATA_PATH)
 async def oauth_resource_metadata(request: Request):
-    base, tenant, scope = _resource(request)
+    base, tenant, audience = _resource(request)
+    scopes = [READ_SCOPE]
+    if get_config().connector_write_workspace_id:
+        scopes.append(WRITE_SCOPE)
     return {
         "resource": base + _MCP_PATH,
         "authorization_servers": [f"https://login.microsoftonline.com/{tenant}/v2.0"],
-        "scopes_supported": [scope],
+        "scopes_supported": [f"{audience}/{scope}" for scope in scopes],
         "bearer_methods_supported": ["header"],
     }
 
@@ -57,18 +64,26 @@ def _rpc(id_, *, result=None, code=None, message=""):
     return JSONResponse(payload, headers=_NO_STORE)
 
 
-def _tool_descriptions(scope: str) -> list[dict]:
-    schemes = [{"type": "oauth2", "scopes": [scope]}]
-    return [{
-        "name": name, "description": description, "inputSchema": model.model_json_schema(),
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
-        "securitySchemes": schemes, "_meta": {"securitySchemes": schemes},
-    } for name, (model, _, description) in _TOOLS.items()]
+def _tool_descriptions(audience: str, tools: dict) -> list[dict]:
+    descriptions = []
+    for name, (model, _, description, scope) in tools.items():
+        scopes = [READ_SCOPE, WRITE_SCOPE] if scope == WRITE_SCOPE else [READ_SCOPE]
+        schemes = [{"type": "oauth2", "scopes": [f"{audience}/{value}" for value in scopes]}]
+        descriptions.append({
+            "name": name, "description": description, "inputSchema": model.model_json_schema(),
+            "annotations": {"readOnlyHint": scope == READ_SCOPE, "destructiveHint": False,
+                            "idempotentHint": True, "openWorldHint": False},
+            "securitySchemes": schemes, "_meta": {"securitySchemes": schemes},
+        })
+    return descriptions
 
 
 @router.post(_MCP_PATH)
 async def dot_mcp(request: Request):
-    base, _, scope = _resource(request)
+    base, _, audience = _resource(request)
+    tools = dict(_TOOLS)
+    if get_config().connector_write_workspace_id:
+        tools["sync_memory"] = _SYNC_TOOL
     if request.headers.get("origin") not in _ALLOWED_ORIGINS | {None}:
         raise HTTPException(status_code=403, detail="Origin not allowed")
     protocol = request.headers.get("mcp-protocol-version")
@@ -78,7 +93,7 @@ async def dot_mcp(request: Request):
         raise HTTPException(status_code=415, detail="Expected application/json")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > 24_576:
+        if len(body) + len(chunk) > (150_000 if "sync_memory" in tools else 24_576):
             raise HTTPException(status_code=413, detail="MCP request too large")
         body.extend(chunk)
     try:
@@ -106,25 +121,28 @@ async def dot_mcp(request: Request):
     if method == "ping":
         return _rpc(id_, result={})
     if method == "tools/list":
-        return _rpc(id_, result={"tools": _tool_descriptions(scope)})
+        return _rpc(id_, result={"tools": _tool_descriptions(audience, tools)})
     if method != "tools/call":
         return _rpc(id_, code=-32601, message="Method not found")
 
     name = params.get("name")
-    if not isinstance(name, str) or name not in _TOOLS:
+    if not isinstance(name, str) or name not in tools:
         return _rpc(id_, code=-32602, message="Unknown tool")
-    model, operation, _ = _TOOLS[name]
+    model, operation, _, scope = tools[name]
     try:
         data = model.model_validate(params.get("arguments", {}))
     except ValidationError:
         return _rpc(id_, code=-32602, message="Invalid tool arguments")
     try:
-        auth = await _authorize_connector(request, request.headers.get("authorization", ""), dot=True)
+        auth = await _authorize_connector(request, request.headers.get("authorization", ""),
+                                          dot=True, scope=scope)
         result = await run_in_threadpool(operation, *auth, data)
     except HTTPException as exc:
         failure = {"isError": True, "content": [{"type": "text", "text": str(exc.detail)}]}
         if exc.status_code == 401:
-            challenge = f'Bearer resource_metadata="{base}{_METADATA_PATH}", scope="{scope}"'
+            scopes = [READ_SCOPE, WRITE_SCOPE] if scope == WRITE_SCOPE else [READ_SCOPE]
+            qualified = " ".join(f"{audience}/{value}" for value in scopes)
+            challenge = f'Bearer resource_metadata="{base}{_METADATA_PATH}", scope="{qualified}"'
             failure["_meta"] = {"mcp/www_authenticate": [challenge]}
         return _rpc(id_, result=failure)
 

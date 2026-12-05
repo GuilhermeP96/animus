@@ -130,6 +130,21 @@ The plugin requests the Hub's delegated `Animus.Workspace.Read` scope.
 Workspace grants are stored separately for each client. Assign the approved
 workspace IDs explicitly and test `search` and `fetch` in the target Dot.
 
+To enable connector memory sync, set `ANIMUS_CONNECTOR_WRITE_WORKSPACE_ID`
+to the ID of the owner's private workspace and grant each OAuth client the
+delegated `Animus.Workspace.Write` scope. Muse calls
+`POST /api/connectors/sync` and Dot calls the MCP tool `sync_memory`.
+Each request includes `external_id`, `expected_revision`, `title` and `text`.
+Use revision zero for a new memory, then use the returned revision to edit
+that same memory. Replaying the current content returns the saved ID and
+revision. A stale update with different content returns a conflict.
+
+Each OAuth client owns its own record for a given key. The Hub checks that
+the user owns the workspace, has editor access, and selected that workspace
+for the client. Connector memories enter the regular peer pull stream.
+Peers on 0.10.5 or later apply edits by revision and preserve the original
+Markdown. Older peers can receive newly created notes.
+
 ## What still needs real credentials
 
 - Entra ID app registration (client id/secret, redirect URI) and a
