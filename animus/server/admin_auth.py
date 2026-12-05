@@ -45,6 +45,7 @@ class AdminSession(BaseModel):
     # logged in via OIDC; empty for the legacy local admin).
     instance_id: str = "default"
     user_id: str = ""
+    is_admin: bool = True
 
 
 def validate_credentials(username: str, password: str) -> bool:
@@ -58,7 +59,7 @@ def validate_credentials(username: str, password: str) -> bool:
 
 
 def create_session_token(username: str, *, instance_id: str = "default",
-                         user_id: str = "") -> str:
+                         user_id: str = "", is_admin: bool = True) -> str:
     """Create a JWT session token (scoped to one instance/user)."""
     now = time.time()
     payload = {
@@ -68,6 +69,7 @@ def create_session_token(username: str, *, instance_id: str = "default",
         "iss": "animus-hub",
         "instance_id": instance_id,
         "user_id": user_id,
+        "is_admin": is_admin,
     }
     return jwt.encode(payload, ADMIN_SECRET, algorithm="HS256")
 
@@ -82,6 +84,7 @@ def verify_session_token(token: str) -> Optional[AdminSession]:
             iat=payload["iat"],
             instance_id=payload.get("instance_id", "default"),
             user_id=payload.get("user_id", ""),
+            is_admin=payload.get("is_admin", True) is True,
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
         return None
@@ -105,8 +108,8 @@ def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=SESSION_COOKIE, path="/")
 
 
-def get_current_admin(request: Request) -> Optional[AdminSession]:
-    """Extract admin session from request cookies."""
+def get_current_session(request: Request) -> Optional[AdminSession]:
+    """Extract a Hub session from the request cookies."""
     if not (_ADMIN_SECRET_RAW or _ADMIN_INSECURE):
         return None
     token = request.cookies.get(SESSION_COOKIE)
@@ -116,6 +119,11 @@ def get_current_admin(request: Request) -> Optional[AdminSession]:
     if session and session.instance_id == getattr(request.state, "instance_id", "default"):
         return session
     return None
+
+
+def get_current_admin(request: Request) -> Optional[AdminSession]:
+    session = get_current_session(request)
+    return session if session and session.is_admin else None
 
 
 def require_admin(request: Request) -> AdminSession:

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% set active_page = "account" %}
+{% block title %}Minha conta{% endblock %}
+{% block breadcrumb %}Minha conta{% endblock %}
+{% block content %}
+<h1 class="page-title">Minha conta</h1>
+<section class="card">
+    <div class="card-body">
+        <h2>Workspaces</h2>
+        {% if workspaces %}
+        <ul>
+            {% for workspace in workspaces %}<li>{{ workspace }}</li>{% endfor %}
+        </ul>
+        {% else %}
+        <p>Sua conta ainda não tem acesso a um workspace.</p>
+        {% endif %}
+        <p>Para vincular um dispositivo atribuído à sua conta, use Entrar com Datano no peer.</p>
+    </div>
+</section>
+{% endblock %}

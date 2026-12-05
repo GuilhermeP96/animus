@@ -71,6 +71,10 @@ second workspace that references the origin memories by id
   currently enabled entries in the Hub's per-node registry to that owner,
   preserving explicit bindings. Peers keep their existing HMAC protocol.
   A new registered key requires an explicit user binding after the cutover.
+- The owner can add tenant members by Entra object ID under **Conectores**.
+  Registered members sign in to **Minha conta**, which lists their allowed
+  workspaces. A member can enroll a peer after the owner assigns that device
+  to the member. Administrative routes require an owner or local admin session.
 
 ### Sign in on a peer
 

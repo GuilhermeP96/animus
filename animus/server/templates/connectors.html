@@ -23,12 +23,23 @@
         <p id="user-status" role="status"></p>
     </div>
 </form>
+<form class="card" id="peer-account-form">
+    <div class="card-body">
+        <label for="peer-user">ID da conta no Animus</label>
+        <input id="peer-user" required autocomplete="off" maxlength="128">
+        <label for="assigned-node">Identificador do peer (Node ID)</label>
+        <input id="assigned-node" required autocomplete="off" maxlength="128">
+        <button class="btn" type="submit">Atribuir peer</button>
+        <p id="peer-account-status" role="status"></p>
+    </div>
+</form>
 <script>
 const workspaceForm = document.getElementById('workspace-form');
 const userForm = document.getElementById('user-form');
 const workspaceSelect = document.getElementById('workspace-select');
 const workspaceStatus = document.getElementById('workspace-status');
 const userStatus = document.getElementById('user-status');
+const peerUser = document.getElementById('peer-user');
 const workspaceUrl = '/admin/api/connectors/workspaces';
 
 async function callApi(url, method = 'GET', data) {
@@ -73,11 +84,25 @@ userForm.addEventListener('submit', async event => {
     event.preventDefault();
     const input = document.getElementById('entra-user');
     try {
-        await callApi('/admin/api/entra/users', 'POST', {object_id: input.value.trim()});
+        const account = await callApi('/admin/api/entra/users', 'POST', {object_id: input.value.trim()});
         input.value = '';
+        peerUser.value = account.user_id;
         userStatus.textContent = 'Usuário cadastrado.';
     } catch (error) {
         userStatus.textContent = error.message;
+    }
+});
+
+document.getElementById('peer-account-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const status = document.getElementById('peer-account-status');
+    try {
+        await callApi('/admin/api/entra/peers', 'POST', {
+            user_id: peerUser.value.trim(), node_id: document.getElementById('assigned-node').value.trim()
+        });
+        status.textContent = 'Peer atribuído. O usuário já pode entrar com Datano no dispositivo.';
+    } catch (error) {
+        status.textContent = error.message;
     }
 });
 </script>

@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 
 from animus.collector.models import Memory, MemoryType
 from animus.multitenant import (
-    DEFAULT_AREA_ID, DEFAULT_USER_ID, AccessDenied, adopt_legacy_memories,
-    create_workspace, ensure_multitenant_schema, remove_member, scope_for_node,
+    AREA_PRIVATE, DEFAULT_AREA_ID, DEFAULT_INSTANCE_ID, DEFAULT_USER_ID, AccessDenied,
+    adopt_legacy_memories, bind_node, create_area, create_workspace, ensure_multitenant_schema,
+    remove_member, scope_for_node,
 )
 from animus.server.app import admin_router
 from animus.server import admin_auth, admin_routes, connector_api, peer_enrollment
@@ -101,6 +102,42 @@ def test_entra_owner_login_preserves_identity_and_enrolled_peers(provisioned_hub
         scope_for_node(engine.conn, "newly-provisioned-peer")
     added = client.post("/admin/api/entra/users", json={"object_id": str(uuid4())})
     assert added.status_code == 200 and added.json()["user_id"] != DEFAULT_USER_ID
+
+
+def test_invited_entra_member_signs_in_and_can_only_approve_an_assigned_peer(
+    provisioned_hub, engine, monkeypatch,
+):
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    member_oid = str(uuid4())
+    user_id = client.post("/admin/api/entra/users", json={"object_id": member_oid}).json()["user_id"]
+    area_id = create_area(engine.conn, owner_user_id=user_id, kind=AREA_PRIVATE)
+    create_workspace(engine.conn, area_id=area_id, name="Member private workspace", owner_user_id=user_id)
+    bind_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id="member-peer", user_id=user_id)
+    monkeypatch.setattr(peer_enrollment, "peer_secret_for_instance", lambda *_: "")
+
+    assert _login(client, mint, oid=member_oid).headers["Location"] == "/account"
+    page = client.get("/account")
+    assert "Member private workspace" in page.text
+    assert "Genetic Memory" not in page.text
+    assert client.get("/admin").status_code == 401
+    assert client.get("/admin/connectors").status_code == 401
+    assert client.post("/admin/api/entra/users", json={"object_id": str(uuid4())}).status_code == 401
+
+    for node_id, expected in (("member-peer", 303), ("enrolled-peer", 403), ("unassigned", 403)):
+        enrollment = client.post("/api/peers/login/start", json={"node_id": node_id}).json()
+        code = parse_qs(urlsplit(enrollment["verification_uri"]).query)["code"][0]
+        approved = client.post("/admin/peers/authorize", data={"code": code},
+                               headers={"Origin": "https://testserver"})
+        assert approved.status_code == expected
+        polled = client.post("/api/peers/login/poll", json={"poll_token": enrollment["poll_token"]})
+        assert polled.status_code == (200 if expected == 303 else 202)
+    assert scope_for_node(engine.conn, "member-peer").user_id == user_id
+
+    with engine.conn:
+        engine.conn.execute("UPDATE users SET disabled_at='revoked' WHERE id=?", (user_id,))
+    assert client.get("/account").status_code == 403
+    assert _login(client, mint, oid=member_oid).status_code == 403
 
 
 def test_connector_requires_delegated_token_and_applies_selected_workspace(

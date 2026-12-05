@@ -639,6 +639,11 @@
             </div>
         </div>
         <nav class="sidebar-nav">
+            {% if session.is_admin is defined and not session.is_admin %}
+            <a class="nav-item {% if active_page == 'account' %}active{% endif %}" href="/account">
+                Minha conta
+            </a>
+            {% else %}
             <div class="nav-section">
                 <div class="nav-section-title">Headquarters</div>
                 <a class="nav-item {% if active_page == 'dashboard' %}active{% endif %}" href="/admin">
@@ -678,6 +683,7 @@
                 </a>
                 {% endif %}
             </div>
+            {% endif %}
         </nav>
         <div class="sidebar-footer">
             <div class="sidebar-footer-text">Animus · Guilherme Pinheiro / Datano</div>

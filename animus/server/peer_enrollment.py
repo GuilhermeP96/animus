@@ -10,8 +10,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from ..multitenant import DEFAULT_INSTANCE_ID, user_for_node, log_audit
-from .admin_auth import get_current_admin
+from ..multitenant import AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, user_for_node, log_audit
+from .admin_auth import get_current_admin, get_current_session
 from .admin_routes import _entra_available, templates
 from .app import get_config, get_engine
 from .connector_api import _require_owner
@@ -74,20 +74,29 @@ async def start_peer_login(request: Request, data: PeerLoginStart):
     }, headers=_NO_STORE)
 
 
-def _owner(request: Request, code: str):
+def _signed_in_account(request: Request, code: str):
     if not re.fullmatch(r"[a-f0-9]{32}", code):
         raise HTTPException(status_code=404, detail="Unknown peer authorization")
     engine = _configured(request)
-    session = get_current_admin(request)
+    session = get_current_session(request)
     if session is None or not session.user_id:
         return engine, None
-    _require_owner(request, session)
+    if session.is_admin:
+        _require_owner(request, session)
+    else:
+        with engine._lock:
+            active = engine.conn.execute(
+                "SELECT 1 FROM users WHERE id=? AND auth_provider=? AND disabled_at IS NULL",
+                (session.user_id, AUTH_ENTRA_OIDC),
+            ).fetchone()
+        if active is None:
+            raise HTTPException(status_code=403, detail="This Entra account has no Hub access")
     return engine, session
 
 
 @router.get("/admin/peers/authorize", response_class=HTMLResponse)
 async def authorize_peer_page(request: Request, code: str):
-    engine, session = _owner(request, code)
+    engine, session = _signed_in_account(request, code)
     if session is None:
         return RedirectResponse(f"/login/entra?peer_code={code}", status_code=302, headers=_NO_STORE)
     with engine._lock:
@@ -95,6 +104,10 @@ async def authorize_peer_page(request: Request, code: str):
             "SELECT node_id,node_name,approved_user FROM peer_login_requests WHERE code=? AND expires_at>?",
             (code, int(time.time())),
         ).fetchone()
+        if pending and not session.is_admin and user_for_node(
+            engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id=pending["node_id"],
+        ) != session.user_id:
+            raise HTTPException(status_code=403, detail="This peer is not assigned to your account")
     if not pending:
         raise HTTPException(status_code=404, detail="Peer authorization expired")
     return templates.TemplateResponse(request, "peer_enrollment.html", {
@@ -106,9 +119,9 @@ async def authorize_peer_page(request: Request, code: str):
 async def approve_peer(request: Request):
     form = await request.form(max_files=0, max_fields=2)
     code = str(form.get("code", ""))
-    engine, session = _owner(request, code)
+    engine, session = _signed_in_account(request, code)
     if session is None:
-        raise HTTPException(status_code=403, detail="Sign in as the Datano owner to approve")
+        raise HTTPException(status_code=403, detail="Sign in to Datano to approve")
     origin = urlsplit(get_config().entra_redirect_uri).netloc
     if request.headers.get("origin") != f"https://{origin}":
         raise HTTPException(status_code=403, detail="Invalid approval origin")
@@ -121,6 +134,8 @@ async def approve_peer(request: Request):
             raise HTTPException(status_code=404, detail="Peer authorization expired")
         node_id, approved = pending
         current = user_for_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id=node_id)
+        if not session.is_admin and current != session.user_id:
+            raise HTTPException(status_code=403, detail="This peer is not assigned to your account")
         if current and current != session.user_id:
             raise HTTPException(status_code=409, detail="This peer belongs to another user")
         if not approved:

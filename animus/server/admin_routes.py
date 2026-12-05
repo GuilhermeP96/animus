@@ -34,7 +34,7 @@ from .admin_auth import (
     AdminSession,
     clear_session_cookie,
     create_session_token,
-    get_current_admin,
+    get_current_session,
     require_admin,
     set_session_cookie,
     validate_credentials,
@@ -64,9 +64,9 @@ class LoginForm(BaseModel):
 
 @router.get("/login", response_class=HTMLResponse, name="admin_login")
 async def login_page(request: Request):
-    session = get_current_admin(request)
+    session = get_current_session(request)
     if session:
-        return RedirectResponse(url="/admin", status_code=302)
+        return RedirectResponse(url="/admin" if session.is_admin else "/account", status_code=302)
     return templates.TemplateResponse(request, "login.html", {
         "error": None, "turnstile": public_config(), "entra_enabled": _entra_available(request),
     })
@@ -139,7 +139,7 @@ def _entra_available(request: Request) -> bool:
 
 @router.get("/login/entra", name="admin_login_entra")
 async def login_entra(request: Request, peer_code: str = ""):
-    """Begin a single-tenant authorization code flow for the Hub owner."""
+    """Begin single-tenant authorization for a registered Hub account."""
     if not _entra_available(request):
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
     if peer_code and not re.fullmatch(r"[a-f0-9]{32}", peer_code):
@@ -163,8 +163,8 @@ async def login_entra(request: Request, peer_code: str = ""):
 @router.get("/login/entra/callback", name="admin_login_entra_callback")
 async def login_entra_callback(request: Request, code: str = "",
                                state: str = ""):
-    """Complete sign-in and bind the configured Entra identity to the legacy owner."""
-    from ..multitenant import AccessDenied, claim_legacy_owner
+    """Accept only the configured owner and enabled Entra members."""
+    from ..multitenant import AUTH_ENTRA_OIDC, AccessDenied, claim_legacy_owner
 
     if not _entra_available(request):
         raise HTTPException(status_code=404, detail="Entra ID login is not configured")
@@ -184,29 +184,66 @@ async def login_entra_callback(request: Request, code: str = "",
     except (httpx.HTTPError, jwt.PyJWTError, OIDCError, OSError, TypeError, ValueError, KeyError):
         raise HTTPException(status_code=401, detail="Entra ID sign-in could not be verified") from None
 
-    if subject != entra_subject(config.entra_tenant_id, config.entra_owner_object_id):
-        raise HTTPException(status_code=403, detail="This Entra account is not a Hub administrator")
-
+    is_owner = subject == entra_subject(config.entra_tenant_id, config.entra_owner_object_id)
     email = str(claims.get("preferred_username") or claims.get("email") or "")[:254]
+    engine = get_engine()
     try:
-        node_ids = tuple(provisioned_peer_ids(config.server_peer_keys_file))
-        engine = get_engine()
+        node_ids = tuple(provisioned_peer_ids(config.server_peer_keys_file)) if is_owner else ()
         with engine._lock:
-            user_id = claim_legacy_owner(
-                engine.conn, subject=subject, email=email, legacy_node_ids=node_ids,
-                display_name=str(claims.get("name") or "")[:200],
-            )
+            if is_owner:
+                user_id = claim_legacy_owner(
+                    engine.conn, subject=subject, email=email, legacy_node_ids=node_ids,
+                    display_name=str(claims.get("name") or "")[:200],
+                )
+            else:
+                user = engine.conn.execute(
+                    "SELECT id FROM users WHERE auth_provider=? AND subject=? AND disabled_at IS NULL",
+                    (AUTH_ENTRA_OIDC, subject),
+                ).fetchone()
+                if user is None:
+                    raise HTTPException(status_code=403, detail="This Entra account has no Hub access")
+                user_id = user[0]
     except AccessDenied:
         raise HTTPException(status_code=409, detail="The legacy owner is already assigned") from None
     except (OSError, ValueError, TypeError):
         raise HTTPException(status_code=503, detail="The peer registry is unavailable") from None
-    token = create_session_token(email or user_id, user_id=user_id)
+    token = create_session_token(email or user_id, user_id=user_id, is_admin=is_owner)
     peer_code = continuation[0] if continuation else ""
-    destination = f"/admin/peers/authorize?code={peer_code}" if re.fullmatch(r"[a-f0-9]{32}", peer_code) else "/admin"
+    destination = "/admin" if is_owner else "/account"
+    if re.fullmatch(r"[a-f0-9]{32}", peer_code):
+        destination = f"/admin/peers/authorize?code={peer_code}"
     response = RedirectResponse(url=destination, status_code=302, headers={"Cache-Control": "no-store"})
     set_session_cookie(response, token)
     response.delete_cookie(_ENTRA_TRANSACTION, path="/", secure=True, httponly=True)
     return response
+
+
+@router.get("/account", response_class=HTMLResponse)
+async def member_account(request: Request):
+    from ..multitenant import AUTH_ENTRA_OIDC, accessible_workspace_ids
+
+    session = get_current_session(request)
+    if session is None:
+        return RedirectResponse("/login", status_code=302)
+    if session.is_admin:
+        return RedirectResponse("/admin", status_code=302)
+    engine = get_engine()
+    with engine._lock:
+        active = engine.conn.execute(
+            "SELECT 1 FROM users WHERE id=? AND auth_provider=? AND disabled_at IS NULL",
+            (session.user_id, AUTH_ENTRA_OIDC),
+        ).fetchone()
+        if active is None:
+            raise HTTPException(status_code=403, detail="This Entra account has no Hub access")
+        workspace_ids = set(accessible_workspace_ids(engine.conn, session.user_id))
+        workspace_names = [
+            row[1] for row in engine.conn.execute("SELECT id,name FROM workspaces ORDER BY name")
+            if row[0] in workspace_ids
+        ]
+    return templates.TemplateResponse(
+        request, "account.html", {"session": session, "workspaces": workspace_names},
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 # ── Dashboard ──
