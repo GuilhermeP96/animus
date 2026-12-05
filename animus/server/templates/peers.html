@@ -1,6 +1,20 @@
 {% extends "base.html" %}
 {% set active_page = "peers" %}
 
+{% macro maintenance_kit(node_id, per_node_keys, provisioned_node_ids, registry_unavailable) %}
+    {% if registry_unavailable %}
+    <span>Key registry unavailable</span>
+    {% elif not node_id or (per_node_keys and node_id not in provisioned_node_ids) %}
+    <span>No enabled key for this Node ID</span>
+    {% else %}
+    <button type="button" class="btn btn-sm" data-node-id="{{ node_id }}"
+            onclick="downloadInstallerZip(this, this.nextElementSibling, this.dataset.nodeId)">
+        Download maintenance ZIP
+    </button>
+    <span role="status"></span>
+    {% endif %}
+{% endmacro %}
+
 {% block title %}Brotherhood{% endblock %}
 {% block breadcrumb %}<span>⟁</span> Brotherhood / Connected Peers{% endblock %}
 
@@ -131,7 +145,7 @@
                     </div>
                 </div>
                 <div style="display: flex; gap: 8px; align-items: center; margin-top: 8px;">
-                    <button class="btn" onclick="downloadInstallerZip()">📦 Download Installer ZIP</button>
+                    <button type="button" class="btn" onclick="downloadNewInstallerZip(this)">📦 Download Installer ZIP</button>
                     <span id="kit-msg" role="status" style="font-size: 12px; color: var(--animus-text-dim);"></span>
                 </div>
                 <ol style="font-size: 13px; line-height: 1.8; margin-top: 14px;">
@@ -266,8 +280,8 @@ function showRecruitTab(name) {
     document.querySelectorAll('.recruit-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('.recruit-pane').forEach(p => p.style.display = (p.dataset.pane === name) ? 'block' : 'none');
 }
-async function downloadInstallerZip() {
-    const msg  = document.getElementById('kit-msg');
+function downloadNewInstallerZip(button) {
+    const msg = document.getElementById('kit-msg');
     const name = document.getElementById('kit-node-name').value.trim();
     const id   = document.getElementById('kit-node-id').value;
     {% if per_node_keys %}
@@ -277,6 +291,10 @@ async function downloadInstallerZip() {
         return;
     }
     {% endif %}
+    downloadInstallerZip(button, msg, id, name);
+}
+async function downloadInstallerZip(button, msg, id, name = '') {
+    button.disabled = true;
     msg.style.color = 'var(--animus-text-dim)';
     msg.textContent = 'Building kit…';
     try {
@@ -284,28 +302,30 @@ async function downloadInstallerZip() {
         if (name) params.set('node_name', name);
         if (id)   params.set('node_id', id);
         const url = '/admin/api/peers/installer.zip' + (params.toString() ? '?' + params.toString() : '');
-        const res = await fetch(url, {method: 'HEAD', credentials: 'same-origin', cache: 'no-store'});
-        if (!res.ok) {
-            const errors = {
-                400: 'Select a valid Node ID.',
-                401: 'Your session expired. Sign in again.',
-                404: 'This Node ID has no enabled key. Ask the Hub operator to provision or enable it.',
-                503: 'The key registry is unavailable. Contact the Hub operator.'
-            };
-            throw new Error(errors[res.status] || 'Download unavailable (HTTP ' + res.status + ').');
+        const res = await fetch(url, {credentials: 'same-origin', cache: 'no-store'});
+        if (res.redirected || res.status === 401) {
+            throw new Error('Your session expired. Sign in again.');
         }
-        if (id !== document.getElementById('kit-node-id').value) return;
+        await requireSuccessfulResponse(res);
+        const filename = res.headers.get('Content-Disposition')?.match(/filename="(animus-peer-[A-Za-z0-9_.-]+\.zip)"/i)?.[1];
+        if (res.headers.get('Content-Type') !== 'application/zip' || !filename) {
+            throw new Error('The Hub did not return an installer ZIP.');
+        }
+        const objectUrl = URL.createObjectURL(await res.blob());
         const a = document.createElement('a');
-        a.href = url;
-        a.download = '';
+        a.href = objectUrl;
+        a.download = filename;
         document.body.appendChild(a);
         a.click();
         a.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
         msg.style.color = 'var(--animus-green, #3fb950)';
         msg.textContent = 'Download requested. Check your browser downloads.';
     } catch (e) {
         msg.style.color = 'var(--animus-red, #f85149)';
         msg.textContent = '✗ ' + e.message;
+    } finally {
+        button.disabled = false;
     }
 }
 </script>
@@ -355,7 +375,7 @@ async function downloadInstallerZip() {
                     <td>
                         <span style="font-family: monospace; font-size: 12px;">{{ (peer.last_seen or peer.connected_at or '—')[:19] }}</span>
                     </td>
-                    <td><a class="btn btn-sm" href="/admin/api/peers/installer.zip?node_id={{ peer.node_id }}">ZIP</a></td>
+                    <td>{{ maintenance_kit(peer.node_id, per_node_keys, provisioned_node_ids, registry_unavailable) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -386,6 +406,7 @@ async function downloadInstallerZip() {
                     <th>Workspaces</th>
                     <th>Types</th>
                     <th>Last Activity</th>
+                    <th>Repair</th>
                 </tr>
             </thead>
             <tbody>
@@ -396,6 +417,7 @@ async function downloadInstallerZip() {
                     <td>{{ peer.workspaces }}</td>
                     <td>{{ peer.types }}</td>
                     <td><span style="font-family: monospace; font-size: 12px;">{{ peer.last_activity[:19] if peer.last_activity else '—' }}</span></td>
+                    <td>{{ maintenance_kit(peer.source_node, per_node_keys, provisioned_node_ids, registry_unavailable) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>

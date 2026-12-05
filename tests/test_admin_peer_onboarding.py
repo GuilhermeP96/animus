@@ -6,6 +6,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from animus.collector.models import Memory, MemoryType
 from animus.server.app import admin_router
 from animus.server import admin_routes
 
@@ -77,3 +78,24 @@ def test_shared_key_mode_still_supports_reveal_and_generated_id(admin_client, hu
     assert hub_config.server_secret not in page.text
     assert client.post("/admin/api/peers/secret").json() == {"secret": hub_config.server_secret}
     assert client.get("/admin/api/peers/installer.zip").status_code == 200
+
+
+def test_historical_peers_offer_maintenance_only_for_enabled_keys(
+    admin_client, hub_config, monkeypatch, tmp_path, engine
+):
+    client, app = admin_client
+    hub_config.server_peer_keys_file = tmp_path / "fixture-registry.json"
+    monkeypatch.setattr(admin_routes, "_peers_with_status", lambda: [])
+    monkeypatch.setattr(admin_routes, "provisioned_peer_ids", lambda path: ["Legacy.Peer"])
+    app.dependency_overrides[admin_routes.require_admin] = lambda: {"username": "fixture-admin"}
+    for node_id in ("Legacy.Peer", "Unprovisioned.Peer"):
+        engine.index_memory(Memory(type=MemoryType.USER_NOTE, source_node=node_id, content=node_id))
+
+    page = client.get("/admin/peers")
+    assert page.status_code == 200
+    history = page.text.split("Historical Node Activity", 1)[1]
+    assert 'data-node-id="Legacy.Peer"' in history
+    assert "Download maintenance ZIP" in history
+    assert "Unprovisioned.Peer" in history
+    assert 'data-node-id="Unprovisioned.Peer"' not in history
+    assert "No enabled key for this Node ID" in history
