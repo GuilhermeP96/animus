@@ -9,4 +9,4 @@ that one; the updater uses this one to compare against the hub's declared
 ``latest``).
 """
 
-__version__ = "0.10.1"
+__version__ = "0.10.2"

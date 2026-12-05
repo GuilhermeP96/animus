@@ -100,6 +100,29 @@ def test_note_edit_updates_stable_memory_and_removal_is_marked(obsidian_config, 
     assert metadata["missing"] is True
 
 
+def test_legacy_tag_order_does_not_queue_a_synced_note(obsidian_config, engine):
+    config, vault = obsidian_config
+    (vault / "Etiquetas.md").write_text(
+        "Texto da nota #primeira #segunda", encoding="utf-8",
+    )
+    collector = ObsidianCollector(config)
+    note = collector.collect_all()[0]
+    assert engine.index_memory(note, synced=True)
+    with engine.conn:
+        engine.conn.execute(
+            "UPDATE memories SET tags = ? WHERE id = ?",
+            (json.dumps(sorted(note.tags, reverse=True)), note.id),
+        )
+
+    assert engine.index_batch(collector.collect_all()) == 0
+    assert engine.get_unsynced() == []
+
+    changed = collector.collect_all()[0]
+    changed.tags.append("alterada")
+    assert engine.index_memory(changed)
+    assert [entry["id"] for entry in engine.get_unsynced()] == [note.id]
+
+
 def test_synced_note_update_propagates_but_cannot_replace_local_authority(obsidian_config, engine):
     config, vault = obsidian_config
     note = vault / "Compartilhada.md"

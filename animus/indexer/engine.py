@@ -185,7 +185,7 @@ class IndexEngine:
         searchable = extract_searchable_text(memory)
 
         metadata_json = json.dumps(memory.metadata, default=str)
-        tags_json = json.dumps(memory.tags)
+        tags_json = json.dumps(sorted(memory.tags))
         scope = scope or {}
         scope_values = (
             scope.get("tenant_id", "default"),
@@ -232,7 +232,15 @@ class IndexEngine:
                            WHERE {authority}(memories.content != excluded.content
                               OR memories.metadata != excluded.metadata
                               OR memories.title != excluded.title
-                              OR memories.tags != excluded.tags)""",
+                              OR (memories.tags != excluded.tags AND (
+                                  EXISTS (
+                                      SELECT value FROM json_each(memories.tags)
+                                      EXCEPT SELECT value FROM json_each(excluded.tags)
+                                  ) OR EXISTS (
+                                      SELECT value FROM json_each(excluded.tags)
+                                      EXCEPT SELECT value FROM json_each(memories.tags)
+                                  )
+                              )))""",
                         (
                             memory.id, memory.type.value, memory.source_node,
                             memory.source_path, memory.workspace, memory.timestamp.isoformat(),
