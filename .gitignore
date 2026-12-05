@@ -25,3 +25,4 @@ animus_data/
 .animus/
 *.log
 .pytest_cache/
+.ruff_cache/
