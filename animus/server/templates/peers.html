@@ -289,7 +289,7 @@ async function downloadInstallerZip() {
             const errors = {
                 400: 'Select a valid Node ID.',
                 401: 'Your session expired. Sign in again.',
-                409: 'This Node ID has no enabled key. Ask the Hub operator to provision or enable it.',
+                404: 'This Node ID has no enabled key. Ask the Hub operator to provision or enable it.',
                 503: 'The key registry is unavailable. Contact the Hub operator.'
             };
             throw new Error(errors[res.status] || 'Download unavailable (HTTP ' + res.status + ').');

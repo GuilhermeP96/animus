@@ -40,6 +40,11 @@ class AdminSession(BaseModel):
     user: str
     exp: float
     iat: float
+    # Multi-user scope: which tenant/instance the admin acts on and
+    # which user identity the session represents (Entra ID sub when
+    # logged in via OIDC; empty for the legacy local admin).
+    instance_id: str = "default"
+    user_id: str = ""
 
 
 def validate_credentials(username: str, password: str) -> bool:
@@ -52,14 +57,17 @@ def validate_credentials(username: str, password: str) -> bool:
     return user_ok and pass_ok
 
 
-def create_session_token(username: str) -> str:
-    """Create a JWT session token."""
+def create_session_token(username: str, *, instance_id: str = "default",
+                         user_id: str = "") -> str:
+    """Create a JWT session token (scoped to one instance/user)."""
     now = time.time()
     payload = {
         "sub": username,
         "iat": now,
         "exp": now + SESSION_EXPIRY,
         "iss": "animus-hub",
+        "instance_id": instance_id,
+        "user_id": user_id,
     }
     return jwt.encode(payload, ADMIN_SECRET, algorithm="HS256")
 
@@ -72,6 +80,8 @@ def verify_session_token(token: str) -> Optional[AdminSession]:
             user=payload["sub"],
             exp=payload["exp"],
             iat=payload["iat"],
+            instance_id=payload.get("instance_id", "default"),
+            user_id=payload.get("user_id", ""),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
         return None

@@ -67,10 +67,22 @@ Assert-PrivateDestination $desktop
 if((Get-Item -LiteralPath $desktop).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Desktop reparse refused'}
 $acl=Get-Acl -LiteralPath $desktop
 $acl.SetAccessRuleProtection($true,$false)
-$acl.SetOwner($sid)
+# #14: SetOwner needs SeSecurityPrivilege (elevated). When the installer
+# runs without elevation, taking ownership fails and the whole install
+# aborts — fall back to tightening the ACL only, and say so clearly.
+$isElevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if($isElevated){
+    $acl.SetOwner($sid)
+} else {
+    Write-Host 'Sem privilégios de administrador: a propriedade da pasta não será alterada (o acesso continua restrito ao seu usuário e ao SYSTEM). Para aplicar a propriedade, reexecute como administrador.'
+}
 $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))
 $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule('SYSTEM','FullControl','ContainerInherit,ObjectInherit','None','Allow')))
-Set-Acl -LiteralPath $desktop -AclObject $acl
+try {
+    Set-Acl -LiteralPath $desktop -AclObject $acl
+} catch {
+    throw "Falha ao aplicar permissões em $desktop : $($_.Exception.Message). Reexecute o instalador como administrador."
+}
 $exe=Join-Path $desktop 'Animus.exe'
 $existing=Get-ScheduledTask -TaskName AnimusPeerTray -ErrorAction SilentlyContinue
 if($existing){

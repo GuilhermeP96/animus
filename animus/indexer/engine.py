@@ -138,13 +138,25 @@ class IndexEngine:
                 mem_count   INTEGER DEFAULT 0
             );
         """)
+        # Multi-user migration (idempotent): new tables + scope columns on
+        # memories/sync_state. Legacy rows keep working under the default
+        # tenant / instance / private area.
+        from ..multitenant import ensure_multitenant_schema
 
-    def index_memory(self, memory: Memory, *, synced: bool = False) -> bool:
+        ensure_multitenant_schema(self.conn)
+
+    def index_memory(self, memory: Memory, *, synced: bool = False,
+                     scope: dict | None = None) -> bool:
         """Index a single memory. Returns True if new, False if duplicate.
 
         Pass ``synced=True`` when the memory was received from a peer (i.e.
         on the hub side) — there is nowhere else to push it to, so it must
         not be reported as ``Pending`` in the UI.
+
+        Pass ``scope`` (``tenant_id`` / ``instance_id`` / ``area_id`` /
+        ``workspace_id`` / ``owner_user_id``) on hub ingest so the row is
+        owned by a real workspace. Without it the row lands in the legacy
+        default area, exactly like before multi-user.
         """
         # Auto-extract tags
         memory.tags = extract_tags(memory)
@@ -153,6 +165,14 @@ class IndexEngine:
 
         metadata_json = json.dumps(memory.metadata, default=str)
         tags_json = json.dumps(memory.tags)
+        scope = scope or {}
+        scope_values = (
+            scope.get("tenant_id", "default"),
+            scope.get("instance_id", "default"),
+            scope.get("area_id", "private-default"),
+            scope.get("workspace_id"),
+            scope.get("owner_user_id", ""),
+        )
 
         with self._lock:
             try:
@@ -166,8 +186,10 @@ class IndexEngine:
                     cursor = self.conn.execute(
                         f"""INSERT INTO memories
                            (id, type, source_node, source_path, workspace, timestamp,
-                            title, content, metadata, tags, sequence, synced)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            title, content, metadata, tags, sequence, synced,
+                            tenant_id, instance_id, area_id, workspace_id, owner_user_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                   ?, ?, ?, ?, ?)
                            ON CONFLICT(id) DO UPDATE SET
                             source_node=excluded.source_node,
                             source_path=excluded.source_path,
@@ -178,7 +200,12 @@ class IndexEngine:
                             metadata=excluded.metadata,
                             tags=excluded.tags,
                             sequence=excluded.sequence,
-                            synced=excluded.synced
+                            synced=excluded.synced,
+                            tenant_id=excluded.tenant_id,
+                            instance_id=excluded.instance_id,
+                            area_id=excluded.area_id,
+                            workspace_id=excluded.workspace_id,
+                            owner_user_id=excluded.owner_user_id
                            WHERE {authority}(memories.content != excluded.content
                               OR memories.metadata != excluded.metadata
                               OR memories.title != excluded.title
@@ -188,19 +215,23 @@ class IndexEngine:
                             memory.source_path, memory.workspace, memory.timestamp.isoformat(),
                             memory.title, searchable, metadata_json, tags_json,
                             memory.sequence, 1 if synced else 0,
+                            *scope_values,
                         ),
                     )
                 else:
                     cursor = self.conn.execute(
                         """INSERT OR IGNORE INTO memories
                        (id, type, source_node, source_path, workspace, timestamp,
-                        title, content, metadata, tags, sequence, synced)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        title, content, metadata, tags, sequence, synced,
+                        tenant_id, instance_id, area_id, workspace_id, owner_user_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                               ?, ?, ?, ?, ?)""",
                         (
                             memory.id, memory.type.value, memory.source_node,
                             memory.source_path, memory.workspace, memory.timestamp.isoformat(),
                             memory.title, searchable, metadata_json, tags_json,
                             memory.sequence, 1 if synced else 0,
+                            *scope_values,
                         ),
                     )
                 self.conn.commit()
@@ -210,7 +241,8 @@ class IndexEngine:
             except sqlite3.IntegrityError:
                 return False
 
-    def index_batch(self, memories: list[Memory], *, synced: bool = False) -> int:
+    def index_batch(self, memories: list[Memory], *, synced: bool = False,
+                    scope: dict | None = None) -> int:
         """Index a batch of memories. Returns count of new memories.
 
         Pass ``synced=True`` on the hub-side ingest path so received
@@ -218,7 +250,7 @@ class IndexEngine:
         """
         new_count = 0
         for mem in memories:
-            if self.index_memory(mem, synced=synced):
+            if self.index_memory(mem, synced=synced, scope=scope):
                 new_count += 1
         return new_count
 
@@ -292,13 +324,25 @@ class IndexEngine:
         node: Optional[str] = None,
         tags: Optional[list[str]] = None,
         limit: int = 20,
+        allowed_workspace_ids: Optional[list[str]] = None,
+        workspace_id: Optional[str] = None,
     ) -> list[dict]:
-        """Full-text search across all memories — Eagle Vision."""
+        """Full-text search across all memories — Eagle Vision.
+
+        ``allowed_workspace_ids`` is the caller's access scope (see
+        :mod:`animus.multitenant`). When it is a list, results are
+        restricted to those workspaces — an empty list reads nothing.
+        When it is ``None`` the search behaves as before (legacy
+        single-user databases: local peer index, admin panel). Hub
+        endpoints must always pass an explicit scope.
+        """
         # Clamp limit to prevent excessive result sets
         limit = min(max(1, limit), 200)
 
         match_expr = self._build_fts_query(query)
         if not match_expr:
+            return []
+        if allowed_workspace_ids is not None and not allowed_workspace_ids:
             return []
 
         conditions = ["COALESCE(json_extract(m.metadata, '$.missing'), 0) = 0"]
@@ -319,9 +363,16 @@ class IndexEngine:
         if workspace:
             conditions.append("m.workspace = ?")
             params.append(workspace)
+        if workspace_id:
+            conditions.append("m.workspace_id = ?")
+            params.append(workspace_id)
         if node:
             conditions.append("m.source_node = ?")
             params.append(node)
+        if allowed_workspace_ids:
+            placeholders = ",".join("?" for _ in allowed_workspace_ids)
+            conditions.append(f"m.workspace_id IN ({placeholders})")
+            params.extend(allowed_workspace_ids)
 
         if conditions:
             base_sql += " AND " + " AND ".join(conditions)
@@ -376,13 +427,21 @@ class IndexEngine:
         session: str = "",
         tags: Optional[list[str]] = None,
         limit: int = 50,
+        allowed_workspace_ids: Optional[list[str]] = None,
     ) -> list[dict]:
         """Select export candidates using the MVP's supported selectors."""
         if query:
-            rows = self.search(query, mem_type=mem_type, tags=tags, limit=limit)
+            rows = self.search(query, mem_type=mem_type, tags=tags, limit=limit,
+                               allowed_workspace_ids=allowed_workspace_ids)
         else:
             sql = "SELECT * FROM memories WHERE COALESCE(json_extract(metadata, '$.missing'), 0) = 0"
             params: list = []
+            if allowed_workspace_ids is not None:
+                if not allowed_workspace_ids:
+                    return []
+                placeholders = ",".join("?" for _ in allowed_workspace_ids)
+                sql += f" AND workspace_id IN ({placeholders})"
+                params.extend(allowed_workspace_ids)
             if mem_type:
                 sql += " AND type = ?"
                 params.append(mem_type)
@@ -587,12 +646,23 @@ class IndexEngine:
         return connection.execute(self._distinct_keys_sql(column, index)
                                   + 'SELECT COUNT(value) FROM distinct_keys').fetchone()[0]
 
-    def get_recent(self, limit: int = 20) -> list[dict]:
-        """Get most recent memories."""
+    def get_recent(self, limit: int = 20,
+                   allowed_workspace_ids: Optional[list[str]] = None) -> list[dict]:
+        """Get most recent memories (scoped when a list is passed)."""
+        if allowed_workspace_ids is not None and not allowed_workspace_ids:
+            return []
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT * FROM memories ORDER BY timestamp DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if allowed_workspace_ids:
+                placeholders = ",".join("?" for _ in allowed_workspace_ids)
+                rows = self.conn.execute(
+                    f"SELECT * FROM memories WHERE workspace_id IN ({placeholders})"
+                    " ORDER BY timestamp DESC LIMIT ?",
+                    (*allowed_workspace_ids, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM memories ORDER BY timestamp DESC LIMIT ?", (limit,)
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def close(self) -> None:

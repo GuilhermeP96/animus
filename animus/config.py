@@ -190,6 +190,19 @@ class AnimusConfig(BaseSettings):
     def empty_registry_is_unconfigured(cls, value):
         return None if value == '' else value
 
+    # ── Multi-user / multi-instance (0.10.0) ──
+    instance_id: str = Field(default="default", description="Hub instance this peer belongs to")
+    entra_tenant_id: str = Field(default="", description="Entra ID tenant (single-tenant default; 'common' for multi-tenant)")
+    entra_client_id: str = Field(default="", description="Entra ID application (client) ID")
+    entra_client_secret: str = Field(default="", repr=False, description="Entra ID application secret")
+    entra_redirect_uri: str = Field(default="", description="Entra ID OIDC redirect URI for the admin panel")
+    directory_provider: str = Field(default="", description="Directory provider: entra | openldap | freeipa | sssd_ad | samba_ad")
+    ldap_url: str = Field(default="", description="LDAP(S) URL, e.g. ldaps://ldap.example.com")
+    ldap_bind_dn: str = Field(default="", description="LDAP service-account DN (read-only)")
+    ldap_bind_password: str = Field(default="", repr=False, description="LDAP service-account password")
+    ldap_base_dn: str = Field(default="", description="LDAP search base DN")
+    directory_sync_interval_seconds: int = Field(default=900, description="How often group membership is re-synced")
+
     # ── Tunnel ──
     tunnel_mode: str = Field(
         default="none",

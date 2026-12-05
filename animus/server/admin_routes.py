@@ -32,6 +32,7 @@ from .admin_auth import (
     set_session_cookie,
     validate_credentials,
 )
+from .oidc import EntraOIDC, OIDCError, pkce_pair
 from .app import (
     get_config, get_engine, _connected_peers, _peer_is_online,
     _peers_with_status,
@@ -95,6 +96,67 @@ async def login_submit(request: Request):
 async def logout(request: Request):
     response = RedirectResponse(url="/login", status_code=302)
     clear_session_cookie(response)
+    return response
+
+
+# ── Entra ID (OIDC) login ──────────────────────────────────────────
+
+@router.get("/login/entra", name="admin_login_entra")
+async def login_entra(request: Request):
+    """Start the Entra ID OIDC login (PKCE auth code flow).
+
+    Disabled (404) until ANIMUS_ENTRA_CLIENT_ID is configured.
+    """
+    config = get_config()
+    if not config.entra_client_id:
+        raise HTTPException(status_code=404, detail="Entra ID login is not configured")
+    client = EntraOIDC.from_config(config)
+    verifier, challenge = pkce_pair()
+    url = client.authorization_url(state=str(uuid.uuid4()), code_challenge=challenge)
+    response = RedirectResponse(url=url, status_code=302)
+    response.set_cookie("animus_oidc_verifier", verifier, httponly=True,
+                        secure=True, samesite="lax", max_age=600, path="/")
+    return response
+
+
+@router.get("/login/entra/callback", name="admin_login_entra_callback")
+async def login_entra_callback(request: Request, code: str = "",
+                               state: str = ""):
+    """OIDC callback: exchange the code, resolve the user, mint a
+    scoped admin session (instance + Entra user id)."""
+    config = get_config()
+    if not config.entra_client_id:
+        raise HTTPException(status_code=404, detail="Entra ID login is not configured")
+    verifier = request.cookies.get("animus_oidc_verifier", "")
+    if not code or not verifier:
+        raise HTTPException(status_code=400, detail="Missing authorization code")
+    client = EntraOIDC.from_config(config)
+    try:
+        tokens = client.exchange_code(code, verifier)
+        id_token = tokens.get("id_token", "")
+        if not id_token:
+            raise OIDCError("Entra ID returned no id_token")
+        claims = client.validate_id_token(id_token)
+    except (OIDCError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    from ..multitenant import ensure_multitenant_schema, get_or_create_user
+
+    engine = get_engine()
+    ensure_multitenant_schema(engine.conn)
+    user_id = get_or_create_user(
+        engine.conn,
+        auth_provider="entra",
+        subject=claims.get("oid") or claims.get("sub", ""),
+        email=claims.get("preferred_username") or claims.get("email", ""),
+        display_name=claims.get("name", ""),
+    )
+    instance_id = getattr(request.state, "instance_id", "default")
+    token = create_session_token(
+        claims.get("preferred_username") or user_id,
+        instance_id=instance_id, user_id=user_id)
+    response = RedirectResponse(url="/admin", status_code=302)
+    set_session_cookie(response, token)
+    response.delete_cookie("animus_oidc_verifier", path="/")
     return response
 
 
@@ -888,7 +950,7 @@ async def reveal_secret(
 ):
     """Reveal a credential after an explicit request from an administrator."""
     config = get_config()
-    identity = _require_peer_id(node_id) if config.server_peer_keys_file is not None else "admin-provisioning"
+    identity = _require_peer_id(node_id, config) if config.server_peer_keys_file is not None else "admin-provisioning"
     return JSONResponse(
         {"secret": _provisioned_peer_secret(config, identity)},
         headers={"Cache-Control": "no-store"},
@@ -917,9 +979,26 @@ def _safe_peer_value(value: str | None, fallback: str) -> str:
     return cleaned.strip(".-")[:80] or fallback
 
 
-def _require_peer_id(node_id: str | None) -> str:
+def _provisioned_ids(config) -> list[str]:
+    """Node IDs the Hub operator provisioned (empty when the registry
+    is not configured)."""
+    registry = config.server_peer_keys_file
+    if registry is None:
+        return []
+    try:
+        return provisioned_peer_ids(Path(registry))
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _require_peer_id(node_id: str | None, config=None) -> str:
     if not node_id:
-        raise HTTPException(status_code=400, detail="Enter the exact Node ID provisioned by the Hub operator.")
+        detail = "Enter the exact Node ID provisioned by the Hub operator."
+        if config is not None:
+            ids = _provisioned_ids(config)
+            if ids:
+                detail += " Provisioned nodes: " + ", ".join(ids)
+        raise HTTPException(status_code=400, detail=detail)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", node_id):
         raise HTTPException(status_code=400, detail="Invalid Node ID. Use the exact provisioned identifier.")
     return node_id
@@ -932,12 +1011,17 @@ def _provisioned_peer_secret(config, node_id: str) -> str:
         raise HTTPException(status_code=503, detail="Peer credential registry unavailable. Contact the Hub operator.") from None
     if secret:
         return secret
+    # #13: an unknown Node ID is a not-found, not a conflict — and the
+    # operator gets the provisioned list so the typo is obvious.
+    ids = _provisioned_ids(config)
     detail = (
         "This Node ID has no enabled key. Ask the Hub operator to provision or enable it."
         if config.server_peer_keys_file is not None
         else "The Hub has no configured shared key. Contact the Hub operator."
     )
-    raise HTTPException(status_code=409, detail=detail)
+    if ids:
+        detail += " Provisioned nodes: " + ", ".join(ids)
+    raise HTTPException(status_code=404, detail=detail)
 
 
 def _installer_response(
@@ -1016,7 +1100,7 @@ async def installer_zip(
     secret, node id and node name. Known IDs reuse their registered identity."""
     raw_id = node_id or str(uuid.uuid4())[:12]
     if get_config().server_peer_keys_file is not None:
-        nid = _require_peer_id(node_id)
+        nid = _require_peer_id(node_id, get_config())
     else:
         nid = _safe_peer_value(raw_id, str(uuid.uuid4())[:12])
     known = _connected_peers.get(nid, {})

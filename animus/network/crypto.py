@@ -79,6 +79,23 @@ def derive_peer_key(shared_secret: str, node_id: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def derive_instance_peer_key(instance_secret: str, instance_id: str,
+                             node_id: str) -> str:
+    """Per-instance peer key: the instance secret scopes the derivation,
+    so a key from one instance never authenticates on another."""
+    raw = f"{instance_secret}:{instance_id}:{node_id}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def derive_user_peer_key(instance_secret: str, instance_id: str,
+                         user_id: str, node_id: str) -> str:
+    """Per-user, per-instance peer key. Binds the machine credential to
+    the person enrolled on it: two users sharing one node enroll with
+    different keys, and revoking the user invalidates the key."""
+    raw = f"{instance_secret}:{instance_id}:{user_id}:{node_id}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def sign_message(key: str, message: str) -> str:
     """Sign a message with HMAC-SHA256."""
     return hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()
