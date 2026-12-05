@@ -26,7 +26,7 @@ def test_headers_cover_success_not_found_and_rate_limit(monkeypatch):
             for name, value in SECURITY_HEADERS.items():
                 assert response.headers[name] == value
         import time
-        _rate_buckets["testclient"] = [time.monotonic()] * 60
+        _rate_buckets["testclient|default"] = [time.monotonic()] * 60
         response = client.get("/health/live")
         assert response.status_code == 429
         assert response.headers["content-security-policy"] == CONTENT_SECURITY_POLICY

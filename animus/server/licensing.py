@@ -36,13 +36,22 @@ async def require_peer_license(
     node_name: str = "",
     hostname: str = "",
     client_version: str = "",
+    tenant_id: str = "default",
+    user_id: str = "",
 ) -> dict[str, Any]:
+    """Check whether a peer node is allowed to sync.
+
+    The gate is per tenant/user (multi-user): ``tenant_id``/``user_id``
+    travel in the control-plane payload and the cache key, so an
+    entitlement granted to one tenant/user never leaks into another.
+    """
     url, secret, ttl, grace = _settings()
     if not url or not secret:
         return {"allowed": True, "status": "unmanaged", "subject_id": node_id}
 
     now = time.monotonic()
-    cached = _cache.get(node_id)
+    cache_key = f"{tenant_id}:{user_id}:{node_id}"
+    cached = _cache.get(cache_key)
     if cached and cached[0] > now:
         result = cached[2]
         if not result.get("allowed"):
@@ -59,11 +68,13 @@ async def require_peer_license(
                     "node_name": node_name or None,
                     "hostname": hostname or None,
                     "client_version": client_version or None,
+                    "tenant_id": tenant_id,
+                    "user_id": user_id or None,
                 },
             )
         response.raise_for_status()
         result = response.json()
-        _cache[node_id] = (now + ttl, now, result)
+        _cache[cache_key] = (now + ttl, now, result)
     except (httpx.HTTPError, ValueError) as exc:
         if cached and cached[2].get("allowed") and now - cached[1] <= grace:
             return {**cached[2], "offline": True}

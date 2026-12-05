@@ -23,16 +23,25 @@ from pydantic import BaseModel
 
 from ..config import AnimusConfig
 from ..indexer.engine import IndexEngine, StatsUnavailable
+from ..multitenant import (
+    DEFAULT_INSTANCE_ID, AccessScope, adopt_legacy_memories, scope_for_node,
+    workspace_for_name,
+)
 from ..network.crypto import verify_auth_header
 from ..network.sync import SyncProtocol
+from .instances import (
+    InstanceEngines, peer_secret_for_instance, resolve_instance_id,
+    valid_instance_id,
+)
 from .licensing import require_peer_license
-from .peer_keys import peer_secret, insecure_local_test
+from .peer_keys import insecure_local_test
 
 logger = logging.getLogger("animus.server")
 
 # ── Globals ──
 _config: AnimusConfig | None = None
 _engine: IndexEngine | None = None
+_instance_engines: InstanceEngines | None = None
 _connected_peers: dict[str, dict] = {}  # node_id -> presence info
 
 # A peer counts as "online" when seen (WS message or HTTP sync) within this
@@ -117,9 +126,24 @@ def get_config() -> AnimusConfig:
     return _config
 
 
-def get_engine() -> IndexEngine:
-    assert _engine is not None
-    return _engine
+def get_engine(instance_id: str | None = None) -> IndexEngine:
+    """Engine for one instance. ``None``/``"default"`` returns the legacy
+    global engine (the default instance's database)."""
+    if instance_id is None or instance_id == DEFAULT_INSTANCE_ID:
+        assert _engine is not None
+        return _engine
+    assert _instance_engines is not None
+    return _instance_engines.get(instance_id)
+
+
+def get_instance_id(request: Request) -> str:
+    """Instance resolved by the prefix middleware (``/i/<id>/...``),
+    else by the ``X-Animus-Instance`` header, else ``default``."""
+    state_id = getattr(request.state, "instance_id", None)
+    if state_id:
+        return state_id
+    instance_id, _ = resolve_instance_id(request.url.path, dict(request.headers))
+    return instance_id
 
 
 def _migrate_unwrap_transcript_envelopes(engine: IndexEngine) -> None:
@@ -223,13 +247,20 @@ def _migrate_unwrap_transcript_envelopes(engine: IndexEngine) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _config, _engine
+    global _config, _engine, _instance_engines
     _config = AnimusConfig.load()
     _config.node_role = "hub"
     _config.ensure_dirs()
     # The hub aggregates the entire mesh, including cold index reads after a
     # restart. Peers retain the smaller local budget.
     _engine = IndexEngine(_config.db_path, stats_query_timeout=8.0)
+    _instance_engines = InstanceEngines(_config)
+    # Multi-user adoption: pre-multiuser rows become real workspaces of
+    # the default private area, so legacy peers keep seeing their data.
+    try:
+        adopt_legacy_memories(_engine.conn)
+    except Exception as exc:  # pragma: no cover — defensive
+        logger.warning("Hub legacy-workspace adoption failed: %s", exc)
     # Hub-side migration: any memory already in the DB is, by definition,
     # synced (the hub is the destination). Without this backfill the admin
     # UI shows every imported memory as "Pending" forever.
@@ -254,6 +285,8 @@ async def lifespan(app: FastAPI):
     yield
     if _engine:
         _engine.close()
+    if _instance_engines:
+        _instance_engines.close_all()
     logger.info("Animus Hub stopped")
 
 
@@ -286,14 +319,28 @@ app.include_router(admin_router)
 
 
 @app.middleware("http")
+async def instance_middleware(request: Request, call_next):
+    """Resolve the instance from ``/i/<instance_id>/...`` (prefix is
+    stripped before routing) or the ``X-Animus-Instance`` header."""
+    instance_id, stripped = resolve_instance_id(
+        request.scope.get("path", ""), dict(request.headers))
+    request.scope["path"] = stripped
+    request.scope["raw_path"] = stripped.encode()
+    request.state.instance_id = instance_id
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    """Simple sliding-window rate limiter per client IP."""
+    """Simple sliding-window rate limiter per client IP (and instance)."""
     client_ip = request.client.host if request.client else "unknown"
+    instance_id = getattr(request.state, "instance_id", DEFAULT_INSTANCE_ID)
+    bucket_key = f"{client_ip}|{instance_id}"
     now = time.monotonic()
-    bucket = _rate_buckets[client_ip]
+    bucket = _rate_buckets[bucket_key]
     # Prune expired entries
     cutoff = now - _RATE_LIMIT_WINDOW
-    _rate_buckets[client_ip] = bucket = [t for t in bucket if t > cutoff]
+    _rate_buckets[bucket_key] = bucket = [t for t in bucket if t > cutoff]
     if len(bucket) >= _RATE_LIMIT_REQUESTS:
         return JSONResponse(status_code=429, content={"detail": "Too many requests"})
     bucket.append(now)
@@ -312,12 +359,23 @@ async def security_headers_middleware(request: Request, call_next):
 # ── Auth Dependency ──
 
 async def verify_peer(request: Request) -> str:
-    """Verify peer authentication. Returns node_id."""
+    """Verify peer authentication. Returns node_id.
+
+    Resolves the instance (prefix/header/default) and verifies the HMAC
+    against that instance's secret/registry. Attaches the caller's
+    access scope (``request.state.scope``) for the endpoints.
+    """
     config = get_config()
+    instance_id = get_instance_id(request)
     if insecure_local_test(config):
-        return request.headers.get("x-animus-node", "anonymous")
+        node_id = request.headers.get("x-animus-node", "anonymous")
+        request.state.instance_id = instance_id
+        request.state.user_id = "default-user"
+        request.state.scope = AccessScope(allowed_workspace_ids=None)
+        return node_id
     try:
-        secret = peer_secret(config, request.headers.get('x-animus-node', ''))
+        secret = peer_secret_for_instance(
+            config, instance_id, request.headers.get('x-animus-node', ''))
     except (OSError, ValueError, TypeError):
         raise HTTPException(status_code=503, detail='Peer credential registry unavailable') from None
     if not secret:
@@ -341,13 +399,29 @@ async def verify_peer(request: Request) -> str:
             metadata = {}
     if metadata.get("node_id") and metadata["node_id"] != node_id:
         raise HTTPException(status_code=403, detail="Authenticated node does not match request body")
+    engine = get_engine(instance_id)
+    scope = scope_for_node(engine.conn, node_id, instance_id)
+    request.state.instance_id = instance_id
+    request.state.user_id = scope.user_id
+    request.state.scope = scope
     await require_peer_license(
         node_id,
         node_name=str(metadata.get("node_name") or ""),
         hostname=str(metadata.get("hostname") or ""),
         client_version=str(metadata.get("node_version") or metadata.get("version") or ""),
+        tenant_id=DEFAULT_INSTANCE_ID if instance_id == DEFAULT_INSTANCE_ID else instance_id,
+        user_id=scope.user_id,
     )
     return node_id
+
+
+def _request_scope(request: Request, engine: IndexEngine) -> AccessScope:
+    """Access scope attached by :func:`verify_peer` (hub), or the legacy
+    unscoped scope for direct/local calls."""
+    scope = getattr(request.state, "scope", None)
+    if isinstance(scope, AccessScope):
+        return scope
+    return AccessScope(allowed_workspace_ids=None)
 
 
 # ── Request/Response Models ──
@@ -363,6 +437,8 @@ class PushRequest(BaseModel):
     count: int = 0
     memories: list[dict[str, Any]]
     timestamp: str = ""
+    instance_id: str = "default"
+    workspace_id: str | None = None
 
 
 class PullRequest(BaseModel):
@@ -375,6 +451,8 @@ class PullRequest(BaseModel):
     since: str | None = None
     limit: int = 100
     include_self: bool = False  # If True, also return memories from the requesting node
+    instance_id: str = "default"
+    workspace_id: str | None = None
 
 
 class SearchRequest(BaseModel):
@@ -383,6 +461,8 @@ class SearchRequest(BaseModel):
     mem_type: str | None = None
     workspace: str | None = None
     limit: int = 20
+    instance_id: str = "default"
+    workspace_id: str | None = None
 
 
 # ── API Routes ──
@@ -455,8 +535,8 @@ def health():
 
 
 @app.get("/api/stats")
-async def stats(node_id: str = Depends(verify_peer)):
-    engine = get_engine()
+async def stats(request: Request, node_id: str = Depends(verify_peer)):
+    engine = get_engine(get_instance_id(request))
     try:
         return await run_in_threadpool(engine.get_stats)
     except StatsUnavailable as exc:
@@ -464,9 +544,11 @@ async def stats(node_id: str = Depends(verify_peer)):
 
 
 @app.post("/api/sync/push")
-async def sync_push(req: PushRequest, node_id: str = Depends(verify_peer)):
+async def sync_push(request: Request, req: PushRequest, node_id: str = Depends(verify_peer)):
     """Receive memories from a peer."""
-    engine = get_engine()
+    instance_id = get_instance_id(request)
+    engine = get_engine(instance_id)
+    scope = _request_scope(request, engine)
     _note_peer_activity(
         req.node_id, req.node_name, transport="http",
         node_version=req.node_version, hostname=req.hostname,
@@ -476,7 +558,32 @@ async def sync_push(req: PushRequest, node_id: str = Depends(verify_peer)):
     memories, skipped = SyncProtocol.memories_from_push(data)
     # Hub is the destination — there is nowhere to push these onward,
     # so mark them synced on ingest to avoid a misleading "Pending" UI.
-    new_count = engine.index_batch(memories, synced=True)
+    # Memories are filed into the caller's workspaces (by legacy name,
+    # or the explicit workspace_id when the peer sends one).
+    new_count = 0
+    by_workspace: dict[str, list] = {}
+    for mem in memories:
+        by_workspace.setdefault(mem.workspace or "", []).append(mem)
+    for ws_name, group in by_workspace.items():
+        if req.workspace_id:
+            workspace_id = req.workspace_id
+            area_row = engine.conn.execute(
+                "SELECT area_id FROM workspaces WHERE id = ?", (workspace_id,)
+            ).fetchone()
+            area_id = area_row[0] if area_row else "private-default"
+        else:
+            area_id = "private-default"
+            workspace_id = workspace_for_name(
+                engine.conn, area_id=area_id, name=ws_name,
+                owner_user_id=scope.user_id)
+        group_scope = {
+            "tenant_id": "default",
+            "instance_id": instance_id,
+            "area_id": area_id,
+            "workspace_id": workspace_id,
+            "owner_user_id": scope.user_id,
+        }
+        new_count += engine.index_batch(group, synced=True, scope=group_scope)
 
     logger.info(
         "PUSH from %s (%s): %d memories, %d new, %d skipped",
@@ -493,14 +600,18 @@ async def sync_push(req: PushRequest, node_id: str = Depends(verify_peer)):
 
 
 @app.post("/api/sync/pull")
-async def sync_pull(req: PullRequest, node_id: str = Depends(verify_peer)):
+async def sync_pull(request: Request, req: PullRequest, node_id: str = Depends(verify_peer)):
     """Send memories to a peer.
 
     By default returns memories from OTHER nodes only. Set ``include_self=True``
     to also receive memories the peer originally pushed (useful when the peer's
     local DB was lost / rebuilt and needs to re-hydrate from the hub).
+
+    Results are restricted to the workspaces the caller may read.
     """
-    engine = get_engine()
+    instance_id = get_instance_id(request)
+    engine = get_engine(instance_id)
+    scope = _request_scope(request, engine)
     _note_peer_activity(
         req.node_id, req.node_name, transport="http",
         node_version=req.node_version, hostname=req.hostname,
@@ -516,6 +627,15 @@ async def sync_pull(req: PullRequest, node_id: str = Depends(verify_peer)):
     if req.since:
         conditions.append("timestamp > ?")
         params.append(req.since)
+    if scope.allowed_workspace_ids is not None:
+        if not scope.allowed_workspace_ids:
+            return {"type": "PULL_RESPONSE", "count": 0, "memories": []}
+        placeholders = ",".join("?" for _ in scope.allowed_workspace_ids)
+        conditions.append(f"workspace_id IN ({placeholders})")
+        params.extend(scope.allowed_workspace_ids)
+    if req.workspace_id:
+        conditions.append("workspace_id = ?")
+        params.append(req.workspace_id)
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     params.append(req.limit)
@@ -532,14 +652,21 @@ async def sync_pull(req: PullRequest, node_id: str = Depends(verify_peer)):
 
 
 @app.post("/api/search")
-async def search_memories(req: SearchRequest, node_id: str = Depends(verify_peer)):
-    """Search across all indexed memories — Eagle Vision."""
-    engine = get_engine()
+async def search_memories(request: Request, req: SearchRequest, node_id: str = Depends(verify_peer)):
+    """Search across all indexed memories — Eagle Vision.
+
+    Results are restricted to the workspaces the caller may read.
+    """
+    instance_id = get_instance_id(request)
+    engine = get_engine(instance_id)
+    scope = _request_scope(request, engine)
     results = engine.search(
         req.query,
         mem_type=req.mem_type,
         workspace=req.workspace,
+        workspace_id=req.workspace_id,
         limit=req.limit,
+        allowed_workspace_ids=scope.allowed_workspace_ids,
     )
     return {
         "query": req.query,
@@ -549,9 +676,12 @@ async def search_memories(req: SearchRequest, node_id: str = Depends(verify_peer
 
 
 @app.get("/api/memories/recent")
-async def recent_memories(limit: int = 20, node_id: str = Depends(verify_peer)):
-    engine = get_engine()
-    return {"memories": engine.get_recent(limit)}
+async def recent_memories(request: Request, limit: int = 20, node_id: str = Depends(verify_peer)):
+    instance_id = get_instance_id(request)
+    engine = get_engine(instance_id)
+    scope = _request_scope(request, engine)
+    return {"memories": engine.get_recent(
+        limit, allowed_workspace_ids=scope.allowed_workspace_ids)}
 
 
 @app.get("/api/peers")
@@ -654,12 +784,18 @@ async def websocket_sync(ws: WebSocket):
 
         peer_node_id = msg["node_id"]
         config = get_config()
+        instance_id = resolve_instance_id(ws.scope.get("path", ""), dict(ws.headers))[0]
+        if not valid_instance_id(instance_id):
+            await ws.close(code=4003, reason="Invalid instance")
+            return
+        engine = get_engine(instance_id)
+        scope = scope_for_node(engine.conn, peer_node_id, instance_id)
 
         # Verify auth if configured. The handshake message itself is
         # the signed body, so a stolen header alone can't be replayed
         # against a different handshake.
         try:
-            secret = peer_secret(config, peer_node_id)
+            secret = peer_secret_for_instance(config, instance_id, peer_node_id)
         except (OSError, ValueError, TypeError):
             await ws.close(code=1013, reason='Peer credential registry unavailable')
             return
@@ -689,6 +825,8 @@ async def websocket_sync(ws: WebSocket):
                 node_name=str(msg.get("node_name") or ""),
                 hostname=str(msg.get("hostname") or ""),
                 client_version=str(msg.get("version") or ""),
+                tenant_id=instance_id,
+                user_id=scope.user_id,
             )
         except HTTPException as exc:
             await ws.close(code=4403 if exc.status_code == 403 else 1013, reason=str(exc.detail))
@@ -705,34 +843,52 @@ async def websocket_sync(ws: WebSocket):
         await ws.send_text(SyncProtocol.ack("HANDSHAKE", 1))
 
         # Message loop
-        engine = get_engine()
         while True:
             raw = await ws.receive_text()
-            if secret and peer_secret(config, peer_node_id) != secret:
+            if secret and peer_secret_for_instance(config, instance_id, peer_node_id) != secret:
                 await ws.close(code=4003, reason='Peer credential changed')
                 return
             msg = SyncProtocol.parse(raw)
 
             if msg["type"] == "PUSH":
                 memories, _skipped = SyncProtocol.memories_from_push(msg)
-                new_count = engine.index_batch(memories)
+                new_count = engine.index_batch(
+                    memories,
+                    scope={
+                        "tenant_id": "default",
+                        "instance_id": instance_id,
+                        "area_id": "private-default",
+                        "owner_user_id": scope.user_id,
+                    },
+                )
                 await ws.send_text(SyncProtocol.ack("PUSH", new_count, [m.id for m in memories]))
 
             elif msg["type"] == "PULL":
-                if msg.get("include_self", False):
-                    rows = engine.conn.execute(
-                        "SELECT * FROM memories ORDER BY timestamp DESC LIMIT ?",
-                        (msg.get("limit", 100),),
-                    ).fetchall()
-                else:
-                    rows = engine.conn.execute(
-                        "SELECT * FROM memories WHERE source_node != ? ORDER BY timestamp DESC LIMIT ?",
-                        (peer_node_id, msg.get("limit", 100)),
-                    ).fetchall()
+                pull_conditions: list[str] = []
+                pull_params: list = []
+                if not msg.get("include_self", False):
+                    pull_conditions.append("source_node != ?")
+                    pull_params.append(peer_node_id)
+                if scope.allowed_workspace_ids is not None:
+                    if not scope.allowed_workspace_ids:
+                        await ws.send_text(SyncProtocol.result([]))
+                        continue
+                    placeholders = ",".join("?" for _ in scope.allowed_workspace_ids)
+                    pull_conditions.append(f"workspace_id IN ({placeholders})")
+                    pull_params.extend(scope.allowed_workspace_ids)
+                pull_where = f"WHERE {' AND '.join(pull_conditions)}" if pull_conditions else ""
+                pull_params.append(msg.get("limit", 100))
+                rows = engine.conn.execute(
+                    f"SELECT * FROM memories {pull_where} ORDER BY timestamp DESC LIMIT ?",
+                    pull_params,
+                ).fetchall()
                 await ws.send_text(SyncProtocol.result([dict(r) for r in rows]))
 
             elif msg["type"] == "QUERY":
-                results = engine.search(msg["query"])
+                results = engine.search(
+                    msg["query"],
+                    allowed_workspace_ids=scope.allowed_workspace_ids,
+                )
                 await ws.send_text(SyncProtocol.result(results, msg["query"]))
 
             elif msg["type"] == "HEARTBEAT":
@@ -753,9 +909,10 @@ async def websocket_sync(ws: WebSocket):
 
 def create_app(config: AnimusConfig | None = None) -> FastAPI:
     """Create the FastAPI app (for programmatic use)."""
-    global _config, _engine
+    global _config, _engine, _instance_engines
     if config:
         _config = config
         _config.ensure_dirs()
         _engine = IndexEngine(_config.db_path)
+        _instance_engines = InstanceEngines(_config)
     return app

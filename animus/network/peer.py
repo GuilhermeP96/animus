@@ -126,12 +126,15 @@ class AnimusPeer:
             body_str = SyncProtocol.push(batch)
             secret = self.config.server_secret or self.config.hub_token
             headers = create_auth_header(secret, self.config.node_id, body=body_str)
+            base = self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')
+            prefix = f"/i/{self.config.instance_id}" if self.config.instance_id != 'default' else ''
             async with httpx.AsyncClient(timeout=30, headers=self.config.cloudflare_access_headers()) as client:
                 # Use HTTP POST for batch sync (simpler than WS for one-shots)
                 resp = await client.post(
-                    f"{self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')}/api/sync/push",
+                    f"{base}{prefix}/api/sync/push",
                     content=body_str,
-                    headers={**headers, "Content-Type": "application/json"},
+                    headers={**headers, "Content-Type": "application/json",
+                             "X-Animus-Instance": self.config.instance_id},
                 )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -164,14 +167,18 @@ class AnimusPeer:
                 "os_name": platform.system(),
                 "os_version": platform.release(),
                 "limit": 200,
+                "instance_id": self.config.instance_id,
             })
             secret = self.config.server_secret or self.config.hub_token
             headers = create_auth_header(secret, self.config.node_id, body=body_str)
+            base = self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')
+            prefix = f"/i/{self.config.instance_id}" if self.config.instance_id != 'default' else ''
             async with httpx.AsyncClient(timeout=30, headers=self.config.cloudflare_access_headers()) as client:
                 resp = await client.post(
-                    f"{self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')}/api/sync/pull",
+                    f"{base}{prefix}/api/sync/pull",
                     content=body_str,
-                    headers={**headers, "Content-Type": "application/json"},
+                    headers={**headers, "Content-Type": "application/json",
+                             "X-Animus-Instance": self.config.instance_id},
                 )
                 if resp.status_code == 200:
                     self.status.connection(True)
@@ -189,22 +196,30 @@ class AnimusPeer:
             logger.error("Hub pull error: %s", e)
         return 0
 
-    async def remote_search(self, query: str, *, workspace: str = '', mem_type: str = '', limit: int = 20, strict: bool = False) -> list[dict]:
-        """Search memories via the hub (across all peers)."""
+    async def remote_search(self, query: str, *, workspace: str = '', mem_type: str = '', limit: int = 20, strict: bool = False,
+                          instance_id: str = 'default', workspace_id: str | None = None) -> list[dict]:
+        """Search memories via the hub (across all peers).
+
+        Scoped by instance (``X-Animus-Instance`` header + payload) and
+        optionally one workspace — the hub enforces the caller's access
+        scope, so a peer only ever sees what its user may read.
+        """
         if not self.config.hub_url:
             return []
 
         try:
             body_str = json.dumps({"query": query, "node_id": self.config.node_id,
                                    "workspace": workspace or None, "mem_type": mem_type or None,
-                                   "limit": max(1, min(int(limit), 20))})
+                                   "limit": max(1, min(int(limit), 20)),
+                                   "instance_id": instance_id, "workspace_id": workspace_id})
             secret = self.config.server_secret or self.config.hub_token
             headers = create_auth_header(secret, self.config.node_id, body=body_str)
             async with httpx.AsyncClient(timeout=15, headers=self.config.cloudflare_access_headers()) as client:
                 resp = await client.post(
+                    f"{self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')}/i/{instance_id}/api/search" if instance_id != 'default' else
                     f"{self.config.hub_url.replace('wss://', 'https://').replace('ws://', 'http://')}/api/search",
                     content=body_str,
-                    headers={**headers, "Content-Type": "application/json"},
+                    headers={**headers, "Content-Type": "application/json", "X-Animus-Instance": instance_id},
                 )
                 if resp.status_code == 200:
                     return resp.json().get("results", [])

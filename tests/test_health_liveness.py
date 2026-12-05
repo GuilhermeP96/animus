@@ -21,9 +21,16 @@ async def test_slow_statistics_do_not_block_liveness_or_cached_health(monkeypatc
                     "stats_age_seconds": 0, "stats_status": "ready",
                     "stats_degraded": False}
 
-    monkeypatch.setattr(server, "get_engine", lambda: Engine())
+    monkeypatch.setattr(server, "get_engine", lambda instance_id=None: Engine())
     monkeypatch.setattr(server, "_connected_peers", {})
-    diagnostic = asyncio.create_task(server.stats(node_id="synthetic-node"))
+    from starlette.requests import Request
+    request = Request({
+        "type": "http", "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": "/api/stats", "query_string": b"",
+        "headers": [], "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+    })
+    diagnostic = asyncio.create_task(server.stats(request, node_id="synthetic-node"))
     await asyncio.sleep(0.02)
     assert not diagnostic.done()
     started = time.monotonic()
