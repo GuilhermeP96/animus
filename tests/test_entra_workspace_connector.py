@@ -95,16 +95,30 @@ def _login(client, mint, *, state_override=None, peer_code="", **claims):
     })
 
 
-def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, monkeypatch):
+def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, monkeypatch, tmp_path):
+    import hashlib
+
     client, mint = provisioned_hub
     path = "/admin/api/peers"
     origin = {"Origin": "https://testserver"}
     body = {"node_id": "new-peer"}
     monkeypatch.setattr(peer_enrollment, "reserved_peer_ids", lambda path: {"enrolled-peer", "disabled-peer"})
     monkeypatch.setattr(admin_routes, "peer_secret", lambda config, node_id: "")
+    setup = "/admin/api/peers/setup.exe"
+    executable = b"isolated test artifact"
+    digest = hashlib.sha256(executable).hexdigest()
+    (tmp_path / "AnimusPeerSetup.exe").write_bytes(executable)
+    (tmp_path / "AnimusPeerSetup.sha256").write_text(digest, encoding="ascii")
+    monkeypatch.setattr(admin_routes, "_WINDOWS_SETUP_DIR", tmp_path)
 
     assert client.post(path, json=body, headers=origin).status_code == 401
+    assert client.get(setup).status_code == 401
     assert _login(client, mint).status_code == 302
+    installer = client.get(setup)
+    assert installer.status_code == 200
+    assert installer.content == executable
+    assert installer.headers["X-Animus-Package-SHA256"] == digest
+    assert installer.headers["Cache-Control"] == "private, no-store"
     assert 'id="create-peer-form"' in client.get("/admin/peers").text
     assert client.post(path, json=body, headers={"Origin": "https://other.test"}).status_code == 403
     assert client.post(path, json={"node_id": "../invalid"}, headers=origin).status_code == 422
@@ -136,6 +150,7 @@ def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, mon
     assert revealed.headers["Cache-Control"] == "no-store"
 
     client.cookies.set(admin_auth.SESSION_COOKIE, admin_auth.create_session_token("legacy"))
+    assert client.get(setup).status_code == 403
     assert client.post("/admin/api/peers", json={"node_id": "second-peer"}, headers=origin).status_code == 403
     assert client.get(path, params=body).status_code == 409
 

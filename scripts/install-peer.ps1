@@ -103,6 +103,7 @@ function Install-Deps($dir) {
 
     $script:PythonExe = Find-CompatiblePython $dir
     if (-not $script:PythonExe) {
+        if ($env:ANIMUS_MANAGED_VENV) { Write-Err 'O runtime privado do instalador nao esta disponivel.' }
         if (Test-Cmd winget) {
             Write-Step 'Instalando Python 3.13 para o usuario atual via winget...'
             winget install --id Python.Python.3.13 --exact --scope user --silent `
@@ -215,11 +216,40 @@ function New-VenvAndInstall($dir) {
 # they are running, which used to leave updates half-installed.
 function Enter-PeerMaintenance($dir, $registerTask) {
     $name = 'AnimusPeerDaemon'
-    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
     $venv = [IO.Path]::GetFullPath((Join-Path $dir '.venv')).TrimEnd('\') + '\'
+    if ($env:ANIMUS_MANAGED_VENV -and $registerTask -ne 'yes') { $task = $null }
     if ($task -and $env:ANIMUS_BOOTSTRAP_WHEEL) {
+        $allowed = @($venv)
+        if ($env:ANIMUS_MANAGED_VENV) {
+            $allowed += @(
+                ([IO.Path]::GetFullPath((Join-Path $dir 'managed')).TrimEnd('\') + '\'),
+                ([IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.animus\runtime')).TrimEnd('\') + '\')
+            )
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $principal = $task.Principal.UserId
+            if ($principal -notmatch '^S-1-') {
+                $principal = ([Security.Principal.NTAccount]::new($principal)).Translate(
+                    [Security.Principal.SecurityIdentifier]).Value
+            }
+            if ($principal -ne $identity -or @($task.Actions).Count -ne 1 -or
+                $task.Actions[0].Arguments -notmatch '^\s*(?:-I\s+)?-m\s+animus\.cli\s+daemon(?:\s|$)') {
+                Write-Err 'AnimusPeerDaemon does not match a native peer task owned by this Windows account.'
+            }
+            $previousWorking = $task.Actions[0].WorkingDirectory
+            if ($previousWorking) {
+                $dotenv = Join-Path $previousWorking '.env'
+                if ((Test-Path -LiteralPath $dotenv -PathType Leaf) -and
+                    (Select-String -LiteralPath $dotenv -Pattern '^\s*(?:export\s+)?ANIMUS_DATA_DIR\s*=' -Quiet)) {
+                    Write-Err 'The existing daemon selects a custom data directory through its working directory.'
+                }
+            }
+        }
         $bound = @($task.Actions | Where-Object {
-            $_.Execute -and $_.Execute.Trim('"').StartsWith($venv, [StringComparison]::OrdinalIgnoreCase)
+            $executable = $_.Execute
+            if ($executable) {
+                $allowed | Where-Object { $executable.Trim('"').StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }
+            }
         })
         if (!$bound) {
             if ($registerTask -eq 'yes') { Write-Err 'AnimusPeerDaemon is bound to a different installation.' }
@@ -232,6 +262,10 @@ function Enter-PeerMaintenance($dir, $registerTask) {
     if ($wasRunning) {
         Write-Step "Parando Scheduled Task '$name' para atualizar..."
         Stop-ScheduledTask -TaskName $name -ErrorAction Stop
+    }
+    if ($env:ANIMUS_MANAGED_VENV) {
+        return [pscustomobject]@{ TaskInstalled = $wasInstalled; TaskWasRunning = $wasRunning;
+            OriginalActions = if ($task) { $task.Actions } else { $null } }
     }
 
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -267,18 +301,21 @@ function Enter-PeerMaintenance($dir, $registerTask) {
 }
 
 function Restore-PeerTask($maintenance) {
+    if ($env:ANIMUS_MANAGED_VENV -and $maintenance.OriginalActions) {
+        Set-ScheduledTask -TaskName 'AnimusPeerDaemon' -TaskPath '\' -Action $maintenance.OriginalActions -ErrorAction SilentlyContinue | Out-Null
+    }
     if ($maintenance.TaskInstalled -and $maintenance.TaskWasRunning) {
         Write-Warn 'Restaurando o daemon anterior apos falha na atualizacao...'
-        Start-ScheduledTask -TaskName 'AnimusPeerDaemon' -ErrorAction SilentlyContinue
+        Start-ScheduledTask -TaskName 'AnimusPeerDaemon' -TaskPath '\' -ErrorAction SilentlyContinue
     }
 }
 
 # -- 4. Configurar peer -------------------------------------------------
 function Configure-Peer($dir, $hub, $secret, $id, $name) {
-    $animus = Join-Path $dir '.venv\Scripts\animus.exe'
+    $animus = Join-Path $script:VenvPath 'Scripts\animus.exe'
     if ($env:ANIMUS_BOOTSTRAP_WHEEL) {
         $env:ANIMUS_NODE_NAME = $name
-        $py = Join-Path $dir '.venv\Scripts\python.exe'
+        $py = Join-Path $script:VenvPath 'Scripts\python.exe'
         & $py -I -m animus.network.install_config
         Assert-NativeSuccess 'Apply authenticated peer key'
         return
@@ -306,7 +343,7 @@ function Configure-Peer($dir, $hub, $secret, $id, $name) {
 
 # -- 5. Collect + sync inicial ------------------------------------------
 function Initial-Sync($dir) {
-    $animus = Join-Path $dir '.venv\Scripts\animus.exe'
+    $animus = Join-Path $script:VenvPath 'Scripts\animus.exe'
     Write-Step 'Coletando memorias locais...'
     & $animus collect
     if ($LASTEXITCODE -ne 0) { Write-Warn "collect retornou erro (codigo $LASTEXITCODE)" }
@@ -319,7 +356,7 @@ function Initial-Sync($dir) {
 # -- 6. Scheduled Task - `animus daemon` no logon -----------------------
 function Install-Task($dir, $enabled) {
     if ($enabled -ne 'yes') { return }
-    $python = Join-Path $dir '.venv\Scripts\pythonw.exe'
+    $python = Join-Path $script:VenvPath 'Scripts\pythonw.exe'
     $name   = 'AnimusPeerDaemon'
 
     Write-Step "Registrando Scheduled Task '$name' no logon..."
@@ -330,7 +367,14 @@ function Install-Task($dir, $enabled) {
     # Do not execute animus.exe directly: Windows may lock that console
     # launcher while pip needs to replace it during an automatic update.
     $daemonLog = Join-Path $dir 'daemon.log'
-    $action  = New-ScheduledTaskAction -Execute $python -Argument ('-I -m animus.cli daemon --log-file "'+$daemonLog+'"') -WorkingDirectory $dir
+    $working = if ($env:ANIMUS_MANAGED_VENV) { Split-Path $script:VenvPath -Parent } else { $dir }
+    $daemonArgs = if ($env:ANIMUS_MANAGED_VENV) { '-m animus.cli daemon' } else { '-I -m animus.cli daemon' }
+    $action  = New-ScheduledTaskAction -Execute $python -Argument ($daemonArgs + ' --log-file "'+$daemonLog+'"') -WorkingDirectory $working
+    if ($env:ANIMUS_MANAGED_VENV -and (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue)) {
+        Set-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+        return
+    }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $set     = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
                   -DontStopIfGoingOnBatteries `
@@ -359,11 +403,11 @@ function Install-ClaudeMcp($dir, $enabled) {
         Write-Warn '.claude.json nao encontrado - Claude Code nao instalado neste usuario. Pulando MCP.'
         return
     }
-    $mcp = Join-Path $dir '.venv\Scripts\animus-mcp.exe'
+    $mcp = Join-Path $script:VenvPath 'Scripts\animus-mcp.exe'
     if (-not (Test-Path $mcp)) { Write-Warn "$mcp ausente - pulando MCP"; return }
 
     Write-Step "Registrando MCP 'animus' em $cfg..."
-    $py = Join-Path $dir '.venv\Scripts\python.exe'
+    $py = Join-Path $script:VenvPath 'Scripts\python.exe'
     $script = @"
 import json, sys
 from pathlib import Path
@@ -391,10 +435,18 @@ $nodeNm  = $env:ANIMUS_NODE_NAME
 $repo    = if ($env:ANIMUS_REPO_URL)    { $env:ANIMUS_REPO_URL }    else { $RepoDefault }
 $branch  = if ($env:ANIMUS_BRANCH)      { $env:ANIMUS_BRANCH }      else { 'master' }
 $dir     = if ($env:ANIMUS_INSTALL_DIR) { $env:ANIMUS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'animus' }
+$script:VenvPath = if ($env:ANIMUS_MANAGED_VENV) { $env:ANIMUS_MANAGED_VENV } else { Join-Path $dir '.venv' }
 $task    = if ($env:ANIMUS_INSTALL_TASK){ $env:ANIMUS_INSTALL_TASK }else { 'yes' }
 $mcp     = if ($env:ANIMUS_INSTALL_CLAUDE_MCP) { $env:ANIMUS_INSTALL_CLAUDE_MCP } `
            elseif (Test-Path (Join-Path $env:USERPROFILE '.claude.json')) { 'yes' } else { 'no' }
 
+if ($env:ANIMUS_MANAGED_VENV -and $task -eq 'yes' -and $env:ANIMUS_DATA_DIR) {
+    $persistentData = [Environment]::GetEnvironmentVariable('ANIMUS_DATA_DIR', 'User')
+    if (!$persistentData) { $persistentData = [Environment]::GetEnvironmentVariable('ANIMUS_DATA_DIR', 'Machine') }
+    if (!$persistentData -or [IO.Path]::GetFullPath($persistentData) -ne [IO.Path]::GetFullPath($env:ANIMUS_DATA_DIR)) {
+        Write-Err 'The daemon cannot inherit a data directory configured only in this terminal.'
+    }
+}
 if ([string]::IsNullOrWhiteSpace($hub))    { $hub    = Read-DefaultedHost 'Hub URL' $HubDefault }
 if ([string]::IsNullOrWhiteSpace($secret)) {
     $sec = Read-Host '?  Server secret (HMAC)' -AsSecureString
@@ -418,7 +470,7 @@ $maintenance = Enter-PeerMaintenance $dir $task
 $installCompleted = $false
 try {
     if (-not $env:ANIMUS_BOOTSTRAP_WHEEL) { Clone-Repo $dir $repo $branch }
-    New-VenvAndInstall $dir
+    if (-not $env:ANIMUS_MANAGED_VENV) { New-VenvAndInstall $dir }
     Configure-Peer     $dir   $hub    $secret $nodeId $nodeNm
     Initial-Sync       $dir
     Install-Task       $dir   $task
@@ -436,7 +488,7 @@ Write-Host '  -------------------------------------' -ForegroundColor Magenta
 Write-Host '  Peer registrado com sucesso'           -ForegroundColor Magenta
 Write-Host '  -------------------------------------' -ForegroundColor Magenta
 Write-Host ''
-Write-Host "  Ativar venv:   & '$dir\.venv\Scripts\Activate.ps1'"
+Write-Host "  Ativar venv:   & '$script:VenvPath\Scripts\Activate.ps1'"
 Write-Host '  Comandos:      animus stats  /  animus search "..." '
 Write-Host "  Daemon status: Get-ScheduledTask AnimusPeerDaemon"
 Write-Host ''

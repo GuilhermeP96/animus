@@ -1,5 +1,6 @@
 """Install an Animus peer using only an authenticated Hub bundle."""
 
+import argparse
 import getpass
 import hashlib
 import hmac
@@ -9,6 +10,8 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -94,38 +97,44 @@ def approve_installation(opener, hub, env):
     raise ValueError("Datano approval expired. Run the installer again.")
 
 
-def download_bundle(env, directory):
+def download_bundle(env, directory, embedded=None):
     hub = env["ANIMUS_HUB_URL"].rstrip("/")
     origin = urlsplit(hub)
     if (origin.scheme != "https" or not origin.hostname or origin.username is not None
             or origin.path or origin.query or origin.fragment):
         raise ValueError("Enter the HTTPS origin of your Animus Hub.")
     url = f"{hub}/api/peers/bootstrap-bundles/{bundle_target()}.zip"
-    archive = directory / "peer-bundle.zip"
+    archive = embedded or directory / "peer-bundle.zip"
     opener = build_opener(NoRedirect)
     try:
         token = approve_installation(opener, hub, env)
         headers = peer_headers(env)
         if token:
             headers["X-Animus-Bootstrap-Token"] = token
-        with opener.open(Request(url, headers=headers), timeout=90) as response:
+        with opener.open(Request(url, headers=headers, method="HEAD" if embedded else "GET"), timeout=90) as response:
             expected = response.headers.get("X-Animus-Package-SHA256", "")
             if not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise ValueError("The Hub did not return a verified Animus bundle.")
-            actual, size = hashlib.sha256(), 0
-            with archive.open("wb") as stream:
-                while chunk := response.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > MAX_BUNDLE_BYTES:
-                        raise ValueError("The Animus bundle exceeded the size limit.")
-                    actual.update(chunk)
-                    stream.write(chunk)
+            if not embedded:
+                size = 0
+                with archive.open("wb") as stream:
+                    while chunk := response.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_BUNDLE_BYTES:
+                            raise ValueError("The Animus bundle exceeded the size limit.")
+                        stream.write(chunk)
     except HTTPError as exc:
         if exc.code == 503 and exc.url == url:
             raise ValueError(f"The Hub does not have an installer bundle for {bundle_target()}.") from None
         raise ValueError(f"The Hub returned HTTP {exc.code}. Check the peer key and Datano authorization.") from None
-    if not hmac.compare_digest(actual.hexdigest(), expected):
-        raise ValueError("The Animus bundle checksum did not match.")
+    with archive.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError("The Animus bundle checksum differs from the Hub. Download a new installer.")
+    extract_bundle(archive, directory)
+
+
+def extract_bundle(archive, directory):
     with ZipFile(archive) as package:
         entries = package.infolist()
         if (sum(entry.file_size for entry in entries) > MAX_BUNDLE_BYTES * 2
@@ -139,41 +148,97 @@ def download_bundle(env, directory):
         package.extractall(directory)
 
 
-def run(kit_config):
+def install_managed_venv(env, bundle_dir):
+    install_dir = Path(env["ANIMUS_INSTALL_DIR"]).absolute()
+    managed = install_dir / "managed"
+    for path in (install_dir, managed):
+        path.mkdir(parents=True, exist_ok=True)
+        if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Animus installation directory cannot be a junction or link.")
+    slot = Path(tempfile.mkdtemp(prefix="peer-", dir=managed))
+    runtime = slot / "python"
+    venv = slot / "venv"
+    shutil.copytree(Path(sys.executable).parent, runtime)
+    python = runtime / "python.exe"
+    print("Preparing the embedded Animus environment...", flush=True)
+    subprocess.run([python, "-I", "-m", "venv", venv], env=env, check=True)
+    venv_python = venv / "Scripts" / "python.exe"
+    subprocess.run([
+        venv_python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+        "install", "--quiet", "--no-index", "--only-binary", ":all:", "--find-links", bundle_dir / "wheels",
+        env["ANIMUS_BOOTSTRAP_WHEEL"],
+    ], env=env, check=True)
+    subprocess.run([venv_python, "-I", "-m", "pip", "check"], env=env, check=True)
+    subprocess.run([
+        venv_python, "-I", "-c",
+        "import animus, cryptography, sqlite3; print('Animus', animus.__version__)",
+    ], env=env, check=True)
+    env["ANIMUS_MANAGED_VENV"] = str(venv)
+    env["ANIMUS_PYTHON"] = str(python)
+
+
+def prepare_wheels(env, root):
+    wheels = list((root / "wheels").glob("animus-*.whl"))
+    if len(wheels) != 1:
+        raise ValueError("The installer must contain exactly one Animus wheel.")
+    env["ANIMUS_WHEELHOUSE"] = str(root / "wheels")
+    env["ANIMUS_BOOTSTRAP_WHEEL"] = str(wheels[0])
+    env["PIP_CONFIG_FILE"] = os.devnull
+
+
+def run(kit_config, embedded=None, native_script=None, smoke=False):
     env = dict(os.environ)
+    if smoke:
+        with tempfile.TemporaryDirectory(prefix="Animus isolated test ") as temporary:
+            root = Path(temporary)
+            extract_bundle(embedded, root)
+            prepare_wheels(env, root)
+            env["ANIMUS_INSTALL_DIR"] = str(root / "Install root")
+            install_managed_venv(env, root)
+        return 0
     if kit_config:
         for line in Path(kit_config).read_text(encoding="utf-8-sig").splitlines():
             key, _, value = line.partition("=")
             if key in ENV_KEYS:
                 env[key] = value
     env["ANIMUS_HUB_URL"] = env.get("ANIMUS_HUB_URL") or input("Animus Hub HTTPS URL: ").strip()
-    env["ANIMUS_NODE_ID"] = env.get("ANIMUS_NODE_ID") or secrets.token_hex(6)
+    env["ANIMUS_NODE_ID"] = env.get("ANIMUS_NODE_ID") or (
+        input("Node ID from the Hub: ").strip() if embedded else secrets.token_hex(6)
+    )
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", env["ANIMUS_NODE_ID"]):
         raise ValueError("Enter the exact Node ID from the Hub.")
     env["ANIMUS_SERVER_SECRET"] = env.get("ANIMUS_SERVER_SECRET") or getpass.getpass("Peer key from the Hub: ")
     if not env["ANIMUS_SERVER_SECRET"]:
         raise ValueError("The peer key is required.")
     env["ANIMUS_NODE_NAME"] = env.get("ANIMUS_NODE_NAME") or platform.node() or env["ANIMUS_NODE_ID"]
-    env["PIP_CONFIG_FILE"] = os.devnull
     with tempfile.TemporaryDirectory(prefix="animus-bootstrap-") as temporary:
         root = Path(temporary)
-        download_bundle(env, root)
-        wheels = list((root / "wheels").glob("animus-*.whl"))
-        if len(wheels) != 1:
-            raise ValueError("The Hub bundle must contain exactly one Animus wheel.")
-        env["ANIMUS_WHEELHOUSE"] = str(root / "wheels")
-        env["ANIMUS_BOOTSTRAP_WHEEL"] = str(wheels[0])
+        download_bundle(env, root, embedded)
+        prepare_wheels(env, root)
         env["ANIMUS_PYTHON"] = sys.executable
+        if embedded:
+            env["ANIMUS_INSTALL_DIR"] = env.get("ANIMUS_INSTALL_DIR") or str(Path(env["LOCALAPPDATA"]) / "animus")
+            install_managed_venv(env, root)
         if os.name == "nt":
-            args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", root / "install-peer.ps1"]
+            powershell = Path(env["SYSTEMROOT"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            args = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    native_script or root / "install-peer.ps1"]
         else:
             args = ["bash", root / "install-peer.sh"]
         return subprocess.run(args, env=env, check=False).returncode
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kit_config", nargs="?")
+    parser.add_argument("--embedded-bundle", type=Path)
+    parser.add_argument("--native-script", type=Path)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if (args.self_test or args.native_script) and not args.embedded_bundle:
+        parser.error("The managed setup requires an embedded bundle.")
     try:
-        sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else None))
-    except (OSError, ValueError, EOFError, BadZipFile) as exc:
+        sys.exit(run(args.kit_config, args.embedded_bundle, args.native_script, args.self_test))
+    except (OSError, ValueError, EOFError, BadZipFile, subprocess.CalledProcessError) as exc:
         print(f"Animus installation stopped: {exc}", file=sys.stderr)
         sys.exit(1)

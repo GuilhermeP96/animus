@@ -797,6 +797,7 @@ async def peer_bootstrap_approval(request: Request, node_id: str = Depends(verif
 
 
 @app.get("/api/peers/bootstrap-bundles/{target}.zip", include_in_schema=False)
+@app.head("/api/peers/bootstrap-bundles/{target}.zip", include_in_schema=False)
 def peer_bootstrap_bundle(request: Request, target: str, node_id: str = Depends(verify_peer)):
     from .peer_enrollment import bootstrap_approval
 

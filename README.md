@@ -106,6 +106,16 @@ flowchart TB
 
 ### Peer (cada máquina)
 
+#### Windows x64 — instalador autônomo
+
+No painel de peers, baixe **Download Windows x64 installer (.exe)**.
+O executável contém Python, Animus e suas dependências. Informe a URL
+HTTPS, o Node ID e a chave do peer e autorize a instalação no navegador.
+O Hub confirma a aprovação e o hash do pacote. A instalação usa um
+ambiente privado na conta Windows, com os arquivos já incluídos no EXE.
+Para manutenção, informe o Node ID existente. Use o executável publicado
+pelo seu Hub para a versão atual do pacote.
+
 #### Opção A — Self-install ZIP (recomendada)
 
 No Hub, abra **`/admin/peers`**, crie ou selecione o Node ID e use **Download

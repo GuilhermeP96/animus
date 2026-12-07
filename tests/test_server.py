@@ -105,6 +105,7 @@ class TestRootAndHealth:
             token = approval["poll_token"]
             assert browser.get("/api/peers/bootstrap-approval", headers=signed(token=token)).status_code == 202
             assert browser.get(bundle, headers=signed(token=token)).status_code == 403
+            assert browser.head(bundle, headers=signed(token=token)).status_code == 403
             assert browser.get(bundle, headers=signed("wrong-peer", token)).status_code == 403
             auth_cookie = admin_auth.create_session_token("owner", user_id=DEFAULT_USER_ID)
             browser.cookies.set(admin_auth.SESSION_COOKIE, auth_cookie)
@@ -120,6 +121,10 @@ class TestRootAndHealth:
             assert downloaded.content == content
             assert downloaded.headers["X-Animus-Package-SHA256"] == digest
             assert downloaded.headers["Cache-Control"] == "private, no-store"
+            embedded = browser.head(bundle, headers=signed(token=token))
+            assert embedded.status_code == 200
+            assert embedded.content == b""
+            assert embedded.headers["X-Animus-Package-SHA256"] == digest
 
     def test_root(self, client):
         resp = client.get("/")

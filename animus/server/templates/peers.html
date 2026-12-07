@@ -39,6 +39,13 @@
             {% endif %}
         </p>
         {% if can_create_peer %}
+        <div style="margin: 12px 0;">
+            <a class="btn" href="/admin/api/peers/setup.exe">Download Windows x64 installer (.exe)</a>
+            <p style="color: var(--animus-text-dim); font-size: 12px;">
+                Includes Python and all Animus dependencies. Enter the Node ID and peer key when
+                prompted, then approve the installation with Datano.
+            </p>
+        </div>
         <form id="create-peer-form" class="peer-create" onsubmit="createPeer(event)">
             <div>
                 <label for="new-peer-id">New Node ID</label>

@@ -25,7 +25,7 @@ import httpx
 import jwt
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
@@ -1047,6 +1047,27 @@ def _peer_owner_engine(request: Request, session: AdminSession):
         if exc.status_code != 403:
             raise
         return None
+
+
+_WINDOWS_SETUP_DIR = Path("/opt/animus-peer-setup")
+
+
+@router.get("/admin/api/peers/setup.exe", include_in_schema=False)
+async def peer_setup_exe(request: Request, session: AdminSession = Depends(require_admin)):
+    if _peer_owner_engine(request, session) is None:
+        raise HTTPException(status_code=403, detail="Sign in as the Datano Hub owner")
+    directory = _WINDOWS_SETUP_DIR
+    artifact = directory / "AnimusPeerSetup.exe"
+    try:
+        digest = (directory / "AnimusPeerSetup.sha256").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        digest = ""
+    if not artifact.is_file() or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        raise HTTPException(status_code=503, detail="Windows installer unavailable on this Hub")
+    return FileResponse(
+        artifact, filename=artifact.name, media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store", "X-Animus-Package-SHA256": digest},
+    )
 
 
 @router.post("/admin/api/peers/secret", name="admin_reveal_secret")
