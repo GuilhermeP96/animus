@@ -52,6 +52,75 @@ class TestRootAndHealth:
         assert resp.status_code == 200
         assert resp.json() == {"status": "alive"}
 
+    def test_bootstrap_requires_peer_key_and_tenant_approval(self, hub_app, hub_config, tmp_path, monkeypatch):
+        from contextlib import closing
+        import hashlib
+        import secrets
+        from uuid import uuid4
+
+        from animus.multitenant import AUTH_ENTRA_OIDC, DEFAULT_USER_ID
+        from animus.network.crypto import create_auth_header
+        from animus.server import admin_auth
+        from animus.server.oidc import entra_subject
+
+        key = secrets.token_urlsafe(48)
+        node_id = "kit-fixture"
+        hub_config.server_peer_keys_file = tmp_path / "registry.json"
+        hub_config.entra_tenant_id = str(uuid4())
+        hub_config.entra_client_id = str(uuid4())
+        hub_config.entra_owner_object_id = str(uuid4())
+        hub_config.entra_client_secret = str(uuid4())
+        hub_config.entra_redirect_uri = "https://testserver/login/entra/callback"
+        monkeypatch.setattr(server_module, "_resolve_peer_secret", lambda config, instance, node: key)
+        monkeypatch.setattr(admin_auth, "_ADMIN_SECRET_RAW", "fixture")
+        monkeypatch.setattr(admin_auth, "ADMIN_SECRET", secrets.token_urlsafe(48))
+        monkeypatch.setenv("ANIMUS_BOOTSTRAP_DIR", str(tmp_path))
+        subject = entra_subject(hub_config.entra_tenant_id, hub_config.entra_owner_object_id)
+        engine = server_module._engine
+        with engine.conn:
+            engine.conn.execute("UPDATE users SET auth_provider=?,subject=? WHERE id=?",
+                                (AUTH_ENTRA_OIDC, subject, DEFAULT_USER_ID))
+            engine.conn.executemany("INSERT INTO node_users (instance_id,node_id,user_id) VALUES ('default',?,?)",
+                                    [(node_id, DEFAULT_USER_ID), ("wrong-peer", DEFAULT_USER_ID)])
+        target = "windows-x86_64-cp313"
+        content = b"local installer fixture"
+        digest = hashlib.sha256(content).hexdigest()
+        (tmp_path / f"{target}.zip").write_bytes(content)
+        (tmp_path / f"{target}.sha256").write_text(digest, encoding="ascii")
+        bundle = f"/api/peers/bootstrap-bundles/{target}.zip"
+
+        def signed(node=node_id, token=None):
+            headers = create_auth_header(key, node, secure=True)
+            if token:
+                headers["X-Animus-Bootstrap-Token"] = token
+            return headers
+
+        with closing(TestClient(hub_app, base_url="https://testserver", follow_redirects=False)) as browser:
+            assert browser.get(bundle).status_code == 401
+            assert browser.get(bundle, headers=signed()).status_code == 403
+            started = browser.post("/api/peers/bootstrap-authorize", headers=signed())
+            assert started.status_code == 200, started.text
+            approval = started.json()
+            code = approval["verification_uri"].split("=", 1)[1]
+            token = approval["poll_token"]
+            assert browser.get("/api/peers/bootstrap-approval", headers=signed(token=token)).status_code == 202
+            assert browser.get(bundle, headers=signed(token=token)).status_code == 403
+            assert browser.get(bundle, headers=signed("wrong-peer", token)).status_code == 403
+            auth_cookie = admin_auth.create_session_token("owner", user_id=DEFAULT_USER_ID)
+            browser.cookies.set(admin_auth.SESSION_COOKIE, auth_cookie)
+            page = browser.get("/admin/peers/authorize", params={"code": code})
+            assert "Autorizar instalação" in page.text
+            accepted = browser.post("/admin/peers/authorize", data={"code": code},
+                                    headers={"Origin": "https://testserver"})
+            assert accepted.status_code == 303
+            assert browser.post("/api/peers/login/poll", json={"poll_token": token}).status_code == 404
+            assert browser.get("/api/peers/bootstrap-approval", headers=signed(token=token)).json() == {"approved": True}
+            downloaded = browser.get(bundle, headers=signed(token=token))
+            assert downloaded.status_code == 200
+            assert downloaded.content == content
+            assert downloaded.headers["X-Animus-Package-SHA256"] == digest
+            assert downloaded.headers["Cache-Control"] == "private, no-store"
+
     def test_root(self, client):
         resp = client.get("/")
         assert resp.status_code == 200
@@ -304,7 +373,7 @@ class TestPeersEndpoint:
         with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
             names = archive.namelist()
             assert names == [
-                "peer.env", "install.sh", "install.ps1", "install.bat",
+                "peer.env", "bootstrap.py", "install.sh", "install.ps1", "install.bat",
                 "COPILOT.md", "README.md",
             ]
             assert all("/" not in name for name in names)
@@ -312,10 +381,10 @@ class TestPeersEndpoint:
             assert installer_bytes.startswith(b"\xef\xbb\xbf")
             installer = installer_bytes.decode("utf-8-sig")
             batch = archive.read("install.bat").decode()
-            assert "Get-ScheduledTask -TaskName 'AnimusPeerDaemon'" in installer
-            assert "Test-Path $installedSource" in installer
-            assert "git -C $installDir fetch" in installer
-            assert "exit $installExitCode" in installer
+            assert "api/peers/bootstrap/bootstrap.py" in installer
+            assert "github" not in installer.lower()
+            assert "github" not in archive.read("install.sh").decode().lower()
+            assert "api/peers/bootstrap-bundles/" in archive.read("bootstrap.py").decode()
             assert "-Verb RunAs" not in batch
             peer_env = archive.read("peer.env").decode()
         assert "ANIMUS_NODE_ID=panthro-id" in peer_env

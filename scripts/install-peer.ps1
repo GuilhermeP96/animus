@@ -118,6 +118,7 @@ function Install-Deps($dir) {
         Write-Err 'Python 3.13 foi instalado, mas o executavel nao foi localizado.'
     }
 
+    if ($env:ANIMUS_BOOTSTRAP_WHEEL) { return }
     if (-not (Test-Cmd git)) {
         if (Test-Cmd winget) {
             Write-Step 'Instalando Git para o usuario atual via winget...'
@@ -159,6 +160,9 @@ function New-VenvAndInstall($dir) {
     if (Test-Path $venv) {
         $venvPython = Test-PythonCandidate (Join-Path $venv 'Scripts\python.exe')
         if (-not $venvPython) {
+            if ($env:ANIMUS_BOOTSTRAP_WHEEL) {
+                Write-Err 'O virtualenv antigo nao usa Python 3.11+. Preserve-o e selecione um novo diretorio de instalacao.'
+            }
             Write-Warn 'O virtualenv existente usa Python abaixo de 3.11; ele sera recriado.'
             Remove-Item -LiteralPath $venv -Recurse -Force
         }
@@ -169,6 +173,14 @@ function New-VenvAndInstall($dir) {
         Assert-NativeSuccess 'python -m venv'
     }
     $py  = Join-Path $venv 'Scripts\python.exe'
+    if ($env:ANIMUS_BOOTSTRAP_WHEEL) {
+        Write-Step 'Installing the verified Animus Hub bundle...'
+        & $py -I -m pip --isolated --disable-pip-version-check install --no-index --only-binary ':all:' --find-links $env:ANIMUS_WHEELHOUSE --upgrade --force-reinstall $env:ANIMUS_BOOTSTRAP_WHEEL
+        Assert-NativeSuccess 'Install Animus Hub bundle'
+        & $py -I -m pip check
+        Assert-NativeSuccess 'Validate Animus dependencies'
+        return
+    }
     & $py -m pip install --quiet --upgrade pip
     Assert-NativeSuccess 'pip upgrade'
 
@@ -201,9 +213,19 @@ function New-VenvAndInstall($dir) {
 # Stop the existing task and processes launched from this peer's venv before
 # pip replaces console launchers. Windows locks animus.exe/animus-mcp.exe while
 # they are running, which used to leave updates half-installed.
-function Enter-PeerMaintenance($dir) {
+function Enter-PeerMaintenance($dir, $registerTask) {
     $name = 'AnimusPeerDaemon'
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    $venv = [IO.Path]::GetFullPath((Join-Path $dir '.venv')).TrimEnd('\') + '\'
+    if ($task -and $env:ANIMUS_BOOTSTRAP_WHEEL) {
+        $bound = @($task.Actions | Where-Object {
+            $_.Execute -and $_.Execute.Trim('"').StartsWith($venv, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if (!$bound) {
+            if ($registerTask -eq 'yes') { Write-Err 'AnimusPeerDaemon is bound to a different installation.' }
+            $task = $null
+        }
+    }
     $wasInstalled = $null -ne $task
     $wasRunning = $wasInstalled -and $task.State -eq 'Running'
 
@@ -212,7 +234,6 @@ function Enter-PeerMaintenance($dir) {
         Stop-ScheduledTask -TaskName $name -ErrorAction Stop
     }
 
-    $venv = [IO.Path]::GetFullPath((Join-Path $dir '.venv')).TrimEnd('\') + '\'
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ExecutablePath -and $_.ExecutablePath.StartsWith(
             $venv, [StringComparison]::OrdinalIgnoreCase
@@ -255,6 +276,13 @@ function Restore-PeerTask($maintenance) {
 # -- 4. Configurar peer -------------------------------------------------
 function Configure-Peer($dir, $hub, $secret, $id, $name) {
     $animus = Join-Path $dir '.venv\Scripts\animus.exe'
+    if ($env:ANIMUS_BOOTSTRAP_WHEEL) {
+        $env:ANIMUS_NODE_NAME = $name
+        $py = Join-Path $dir '.venv\Scripts\python.exe'
+        & $py -I -m animus.network.install_config
+        Assert-NativeSuccess 'Apply authenticated peer key'
+        return
+    }
     $env:ANIMUS_NODE_ID   = $id
     $env:ANIMUS_NODE_NAME = $name
     & $animus init                           | Out-Null
@@ -302,7 +330,7 @@ function Install-Task($dir, $enabled) {
     # Do not execute animus.exe directly: Windows may lock that console
     # launcher while pip needs to replace it during an automatic update.
     $daemonLog = Join-Path $dir 'daemon.log'
-    $action  = New-ScheduledTaskAction -Execute $python -Argument ('-m animus.cli daemon --log-file "'+$daemonLog+'"') -WorkingDirectory $dir
+    $action  = New-ScheduledTaskAction -Execute $python -Argument ('-I -m animus.cli daemon --log-file "'+$daemonLog+'"') -WorkingDirectory $dir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $set     = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
                   -DontStopIfGoingOnBatteries `
@@ -386,10 +414,10 @@ if ([string]::IsNullOrWhiteSpace($nodeId)) {
 }
 Write-Step "Plano:  install_dir=$dir  hub=$hub  node_id=$nodeId  service=$task  claude-mcp=$mcp"
 Write-Host ''
-$maintenance = Enter-PeerMaintenance $dir
+$maintenance = Enter-PeerMaintenance $dir $task
 $installCompleted = $false
 try {
-    Clone-Repo         $dir   $repo   $branch
+    if (-not $env:ANIMUS_BOOTSTRAP_WHEEL) { Clone-Repo $dir $repo $branch }
     New-VenvAndInstall $dir
     Configure-Peer     $dir   $hub    $secret $nodeId $nodeNm
     Initial-Sync       $dir

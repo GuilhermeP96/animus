@@ -65,7 +65,8 @@ def test_peer_onboarding_uses_exact_provisioned_id(admin_client, hub_config, mon
         assert key not in archive.read("install.sh").decode()
     assert env["ANIMUS_NODE_ID"] == node_id
     assert env["ANIMUS_SERVER_SECRET"] == key
-    assert env["ANIMUS_BRANCH"] == "master"
+    assert "ANIMUS_BRANCH" not in env
+    assert "ANIMUS_REPO_URL" not in env
 
 
 def test_shared_key_mode_still_supports_reveal_and_generated_id(admin_client, hub_config):

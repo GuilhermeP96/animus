@@ -2,8 +2,7 @@
 REM ============================================================================
 REM Animus Peer Installer Kit — Windows double-click entry point
 REM ----------------------------------------------------------------------------
-REM Runs install.ps1 without administrator privileges. Python 3.13 and Git are
-REM installed for the current user when needed. peer.env provides configuration.
+REM Runs install.ps1 with the installed Python. peer.env provides configuration.
 REM ============================================================================
 setlocal
 cd /d "%~dp0"
@@ -16,7 +15,7 @@ for /d %%D in ("%~dp0animus-peer-*") do (
 )
 if not exist "%PS1_FILE%" (
     echo [ERROR] install.ps1 nao encontrado em "%PS1_FILE%".
-    echo Voce extraiu o ZIP por completo? install.bat, install.ps1 e peer.env
+    echo Voce extraiu o ZIP por completo? install.bat, install.ps1, bootstrap.py e peer.env
     echo precisam ficar na MESMA pasta.
     pause
     exit /b 1
@@ -39,7 +38,7 @@ if %RC% equ 0 (
     echo [OK] Instalacao concluida.
 ) else (
     echo [ERRO] PowerShell saiu com codigo %RC%. Veja a saida acima.
-    echo Tambem disponivel: COPILOT.md  ^(passos manuais para o GitHub Copilot^).
+    echo Consulte README.md para os requisitos e proximos passos.
 )
 echo.
 pause

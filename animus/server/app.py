@@ -746,14 +746,75 @@ async def peer_update_kit(
     """Let an authenticated peer download its own install/update/repair kit."""
     if get_instance_id(request) != DEFAULT_INSTANCE_ID:
         raise HTTPException(status_code=404, detail="Installer kit is unavailable for this instance")
-    from .admin_routes import _installer_response, _safe_peer_value
+    from .admin_routes import _installer_response, _require_peer_id, _safe_peer_value
 
-    nid = _safe_peer_value(authenticated_node_id, "peer")
+    nid = _require_peer_id(authenticated_node_id)
     known = _connected_peers.get(authenticated_node_id, {})
     raw_name = known.get("node_name") or known.get("hostname")
     nname = _safe_peer_value(raw_name, f"peer-{nid}")
+    secret = _resolve_peer_secret(get_config(), DEFAULT_INSTANCE_ID, nid)
+    if not secret:
+        raise HTTPException(status_code=401, detail="Peer authentication unavailable")
     return _installer_response(
-        request, nid, nname, str(known.get("os_name") or "")
+        request, nid, nname, str(known.get("os_name") or ""), peer_key=secret
+    )
+
+
+@app.get("/api/peers/bootstrap/{filename}", include_in_schema=False)
+def peer_bootstrap_launcher(filename: str):
+    from .admin_routes import _INSTALLER_KIT_DIR
+
+    if filename not in {"install.sh", "install.ps1", "bootstrap.py"}:
+        raise HTTPException(status_code=404, detail="Unknown installer launcher")
+    return FileResponse(_INSTALLER_KIT_DIR / filename, media_type="text/plain",
+                        headers={"Cache-Control": "no-store"})
+
+
+def _bootstrap_needs_sso() -> bool:
+    config = get_config()
+    return bool(config.entra_tenant_id or config.entra_owner_object_id)
+
+
+@app.post("/api/peers/bootstrap-authorize", include_in_schema=False)
+async def peer_bootstrap_authorize(request: Request, node_id: str = Depends(verify_peer)):
+    from .admin_routes import _require_peer_id
+    from .peer_enrollment import start_peer_approval
+
+    if not _bootstrap_needs_sso():
+        return JSONResponse({"required": False}, headers={"Cache-Control": "no-store"})
+    return start_peer_approval(request, _require_peer_id(node_id), purpose="bootstrap")
+
+
+@app.get("/api/peers/bootstrap-approval", include_in_schema=False)
+async def peer_bootstrap_approval(request: Request, node_id: str = Depends(verify_peer)):
+    from .peer_enrollment import bootstrap_approval
+
+    approved = bootstrap_approval(request, node_id)
+    return JSONResponse(
+        {"approved": approved}, status_code=200 if approved else 202,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/peers/bootstrap-bundles/{target}.zip", include_in_schema=False)
+def peer_bootstrap_bundle(request: Request, target: str, node_id: str = Depends(verify_peer)):
+    from .peer_enrollment import bootstrap_approval
+
+    if _bootstrap_needs_sso() and not bootstrap_approval(request, node_id):
+        raise HTTPException(status_code=403, detail="Datano installer approval pending")
+    if not re.fullmatch(r"(windows|macos|linux|alpine)-(x86_64|aarch64)-cp31[1-4]", target):
+        raise HTTPException(status_code=404, detail="Unknown peer platform")
+    root = Path(os.environ.get("ANIMUS_BOOTSTRAP_DIR", "/opt/animus-bootstrap"))
+    archive = root / f"{target}.zip"
+    try:
+        digest = archive.with_suffix(".sha256").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        digest = ""
+    if not archive.is_file() or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise HTTPException(status_code=503, detail="Hub installer bundle unavailable for this platform")
+    return FileResponse(
+        archive, filename=f"animus-{target}.zip", media_type="application/zip",
+        headers={"Cache-Control": "private, no-store", "X-Animus-Package-SHA256": digest},
     )
 
 

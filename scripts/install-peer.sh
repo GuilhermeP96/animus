@@ -53,6 +53,9 @@ if ! is_root && have_cmd sudo; then SUDO="sudo"; fi
 # ── 2. Instalar dependências (Python 3.11+, git, build essentials) ─────
 install_deps() {
     log "Verificando dependências..."
+    if [[ -n "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then
+        return
+    fi
 
     if have_cmd python3 && have_cmd git && have_cmd pip3; then
         local pyver
@@ -116,10 +119,17 @@ create_venv() {
 
     if [[ ! -d "$venv" ]]; then
         log "Criando virtualenv..."
-        python3 -m venv "$venv"
+        "${ANIMUS_PYTHON:-python3}" -m venv "$venv"
     fi
     # shellcheck disable=SC1091
     source "$venv/bin/activate"
+    if [[ -n "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then
+        "$venv/bin/python" -I -m pip --isolated --disable-pip-version-check install \
+            --no-index --only-binary ':all:' --find-links "$ANIMUS_WHEELHOUSE" \
+            --upgrade --force-reinstall "$ANIMUS_BOOTSTRAP_WHEEL"
+        "$venv/bin/python" -I -m pip check
+        return
+    fi
     pip install --quiet --upgrade pip
     log "Instalando animus (editable)..."
     pip install --quiet -e "$install_dir"
@@ -130,6 +140,10 @@ create_venv() {
 configure_peer() {
     local install_dir=$1
     local hub_url=$2 secret=$3 node_id=$4 node_name=$5
+    if [[ -n "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then
+        ANIMUS_NODE_NAME="$node_name" "$install_dir/.venv/bin/python" -I -m animus.network.install_config
+        return
+    fi
 
     # shellcheck disable=SC1091
     source "$install_dir/.venv/bin/activate"
@@ -214,11 +228,13 @@ EOF
         $SUDO mv /tmp/animus-peer.service "$service_path"
         $SUDO systemctl daemon-reload
         $SUDO systemctl enable --now animus-peer.service
+        if [[ -n "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then $SUDO systemctl restart animus-peer.service; fi
         ok "Serviço ativado: systemctl status animus-peer"
     else
         mv /tmp/animus-peer.service "$service_path"
         systemctl --user daemon-reload
         systemctl --user enable --now animus-peer.service
+        if [[ -n "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then systemctl --user restart animus-peer.service; fi
         ok "Serviço (user) ativado: systemctl --user status animus-peer"
     fi
 }
@@ -339,7 +355,9 @@ EOF
     echo
 
     install_deps
-    clone_repo     "$ANIMUS_INSTALL_DIR" "$ANIMUS_REPO_URL" "$ANIMUS_BRANCH"
+    if [[ -z "${ANIMUS_BOOTSTRAP_WHEEL:-}" ]]; then
+        clone_repo "$ANIMUS_INSTALL_DIR" "$ANIMUS_REPO_URL" "$ANIMUS_BRANCH"
+    fi
     create_venv    "$ANIMUS_INSTALL_DIR"
     configure_peer "$ANIMUS_INSTALL_DIR" "$ANIMUS_HUB_URL" "$ANIMUS_SERVER_SECRET" \
                    "$ANIMUS_NODE_ID" "$ANIMUS_NODE_NAME"

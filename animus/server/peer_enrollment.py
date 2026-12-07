@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from ..multitenant import AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, user_for_node, log_audit
+from ..multitenant import AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, DEFAULT_USER_ID, user_for_node, log_audit
 from .admin_auth import AdminSession, get_current_admin, get_current_session, require_admin
 from .admin_routes import _entra_available, templates
 from .app import get_config, get_engine
@@ -115,6 +115,10 @@ def _configured(request: Request):
 
 @router.post("/api/peers/login/start")
 async def start_peer_login(request: Request, data: PeerLoginStart):
+    return start_peer_approval(request, data.node_id, data.node_name, purpose="enrollment")
+
+
+def start_peer_approval(request: Request, node_id: str, node_name: str = "", *, purpose: str):
     engine = _configured(request)
     code = secrets.token_hex(16)
     token = secrets.token_urlsafe(32)
@@ -124,9 +128,9 @@ async def start_peer_login(request: Request, data: PeerLoginStart):
         if engine.conn.execute("SELECT COUNT(*) FROM peer_login_requests").fetchone()[0] >= 1000:
             raise HTTPException(status_code=429, detail="Too many pending requests")
         engine.conn.execute(
-            "INSERT INTO peer_login_requests (code,poll_hash,node_id,node_name,expires_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (code, _poll_hash(token), data.node_id, data.node_name, now + _TTL_SECONDS),
+            "INSERT INTO peer_login_requests (code,poll_hash,node_id,node_name,expires_at,purpose)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (code, _poll_hash(token), node_id, node_name, now + _TTL_SECONDS, purpose),
         )
     origin = urlsplit(get_config().entra_redirect_uri).netloc
     return JSONResponse({
@@ -162,7 +166,7 @@ async def authorize_peer_page(request: Request, code: str):
         return RedirectResponse(f"/login/entra?peer_code={code}", status_code=302, headers=_NO_STORE)
     with engine._lock:
         pending = engine.conn.execute(
-            "SELECT node_id,node_name,approved_user FROM peer_login_requests WHERE code=? AND expires_at>?",
+            "SELECT node_id,node_name,approved_user,purpose FROM peer_login_requests WHERE code=? AND expires_at>?",
             (code, int(time.time())),
         ).fetchone()
         if pending and not session.is_admin and user_for_node(
@@ -188,17 +192,23 @@ async def approve_peer(request: Request):
         raise HTTPException(status_code=403, detail="Invalid approval origin")
     with engine._lock, engine.conn:
         pending = engine.conn.execute(
-            "SELECT node_id, approved_user FROM peer_login_requests WHERE code=? AND expires_at>?",
+            "SELECT node_id, approved_user, purpose FROM peer_login_requests WHERE code=? AND expires_at>?",
             (code, int(time.time())),
         ).fetchone()
         if not pending:
             raise HTTPException(status_code=404, detail="Peer authorization expired")
-        node_id, approved = pending
+        node_id, approved, purpose = pending
         current = user_for_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id=node_id)
         if not session.is_admin and current != session.user_id:
             raise HTTPException(status_code=403, detail="This peer is not assigned to your account")
         if current and current != session.user_id:
             raise HTTPException(status_code=409, detail="This peer belongs to another user")
+        if not approved and purpose == "bootstrap":
+            engine.conn.execute(
+                "UPDATE peer_login_requests SET approved_user=? WHERE code=?", (session.user_id, code),
+            )
+            log_audit(engine.conn, session.user_id, "peer.bootstrap.approve", detail=node_id)
+            return RedirectResponse(f"/admin/peers/authorize?code={code}", status_code=303, headers=_NO_STORE)
         if not approved:
             legacy = peer_secret_for_instance(get_config(), DEFAULT_INSTANCE_ID, node_id)
             engine.conn.execute(
@@ -222,7 +232,8 @@ async def poll_peer_login(request: Request, data: PeerLoginPoll):
     engine = _configured(request)
     with engine._lock:
         row = engine.conn.execute(
-            "SELECT node_id, approved_user FROM peer_login_requests WHERE poll_hash=? AND expires_at>?",
+            "SELECT node_id, approved_user FROM peer_login_requests"
+            " WHERE poll_hash=? AND expires_at>? AND purpose='enrollment'",
             (_poll_hash(data.poll_token), int(time.time())),
         ).fetchone()
         if not row:
@@ -241,6 +252,28 @@ async def poll_peer_login(request: Request, data: PeerLoginPoll):
         if not key:
             raise HTTPException(status_code=403, detail="Peer authorization revoked")
     return JSONResponse({"node_id": node_id, "peer_key": key}, headers=_NO_STORE)
+
+
+def bootstrap_approval(request: Request, node_id: str) -> bool:
+    token = request.headers.get("x-animus-bootstrap-token", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise HTTPException(status_code=403, detail="Datano installer approval required")
+    engine = _configured(request)
+    with engine._lock:
+        row = engine.conn.execute(
+            "SELECT r.approved_user, u.auth_provider, u.disabled_at"
+            " FROM peer_login_requests r LEFT JOIN users u ON u.id=r.approved_user"
+            " WHERE r.poll_hash=? AND r.node_id=? AND r.purpose='bootstrap' AND r.expires_at>?",
+            (_poll_hash(token), node_id, int(time.time())),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=403, detail="Datano installer approval expired or invalid")
+        if row[0] is None:
+            return False
+        owner = user_for_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id=node_id)
+        if row[1] != AUTH_ENTRA_OIDC or row[2] or row[0] != (owner or DEFAULT_USER_ID):
+            raise HTTPException(status_code=403, detail="Datano installer approval revoked")
+    return True
 
 
 @router.delete("/admin/api/entra/peer-keys/{node_id}")

@@ -30,6 +30,20 @@ RUN pip install --no-cache-dir -c scripts/docker/runtime-security.constraints.tx
 RUN mkdir -p /opt/animus-packages \
     && pip wheel --no-cache-dir --no-deps --wheel-dir /opt/animus-packages .
 
+# Build the offline packages downloaded by installer kits. uv lives only in
+# the build layer's temporary virtual environment.
+ARG ANIMUS_BOOTSTRAP_PLATFORMS="windows-x86_64 linux-x86_64 macos-aarch64 macos-x86_64"
+ARG ANIMUS_BOOTSTRAP_PYTHONS="311 312 313 314"
+RUN python -m venv /tmp/animus-bundle-tools \
+    && /tmp/animus-bundle-tools/bin/pip install --no-cache-dir --only-binary=:all: uv==0.13.9 \
+    && export PATH="/tmp/animus-bundle-tools/bin:$PATH" \
+    && for platform in $ANIMUS_BOOTSTRAP_PLATFORMS; do \
+        for version in $ANIMUS_BOOTSTRAP_PYTHONS; do \
+          python scripts/build-peer-bundle.py "$platform-cp$version" /opt/animus-packages/animus-*.whl /opt/animus-bootstrap || exit 1; \
+        done; \
+      done \
+    && rm -rf /tmp/animus-bundle-tools
+
 # Data volume
 RUN install -d -m 0700 /data/animus
 VOLUME /data/animus

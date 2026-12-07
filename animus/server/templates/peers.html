@@ -71,7 +71,7 @@
             <label for="kit-node-id">Node ID (optional for the ZIP)</label>
             <input id="kit-node-id" type="text" maxlength="128" autocomplete="off"
                    placeholder="Generated if empty"
-                   oninput="clearRevealedSecret()" />
+                   oninput="selectPeer()" />
             {% endif %}
         </div>
 
@@ -111,48 +111,37 @@
                 ③ Run on the Peer
             </div>
             <div class="recruit-tabs" style="display: flex; gap: 4px; border-bottom: 1px solid #30363d; margin-bottom: 0;">
-                {% if not per_node_keys %}
-                <button class="recruit-tab active" data-tab="linux"   onclick="showRecruitTab('linux')">🐧 Linux / macOS</button>
-                {% endif %}
+                <button class="recruit-tab{% if not per_node_keys %} active{% endif %}" data-tab="linux"
+                        onclick="showRecruitTab('linux')">🐧 Linux / macOS</button>
                 <button class="recruit-tab"        data-tab="windows" onclick="showRecruitTab('windows')">🪟 Windows (PowerShell)</button>
                 <button class="recruit-tab{% if per_node_keys %} active{% endif %}" data-tab="zip" onclick="showRecruitTab('zip')">📦 Self-install ZIP</button>
             </div>
 
-            {% if not per_node_keys %}
-            <div class="recruit-pane active" data-pane="linux">
-<pre id="recruit-cmd-linux">curl -fsSL {{ repo_url }}/raw/master/scripts/install-peer.sh | bash</pre>
-                <button class="btn btn-sm" onclick="copyText(document.getElementById('recruit-cmd-linux').innerText)">📋 Copy</button>
+            <div class="recruit-pane" data-pane="linux"{% if per_node_keys %} style="display:none;"{% endif %}>
+                <pre id="recruit-cmd-linux">Select a provisioned Node ID to see the commands.</pre>
+                <button id="copy-linux-command" class="btn btn-sm" disabled
+                        onclick="copyText(document.getElementById('recruit-cmd-linux').textContent, 'linux-cmd-msg')">📋 Copy</button>
+                <span id="linux-cmd-msg" role="status"></span>
                 <span style="font-size: 11px; color: var(--animus-text-dim); margin-left: 8px;">
-                    Installs Python 3.11+/git, clones the repo, registers a systemd unit.
+                    Requires Python 3.11–3.14. Paste the peer key when prompted.
                 </span>
             </div>
-            {% endif %}
 
             <div class="recruit-pane" data-pane="windows" style="display:none;">
-                {% if per_node_keys %}
-                <p>Select the Node ID above. Run the commands in a new PowerShell window on
-                   the target peer. When prompted for the HMAC key, paste it from Reveal → Copy.</p>
-                <pre id="recruit-cmd-windows" data-installer="{{ repo_url | replace('github.com', 'raw.githubusercontent.com') }}/master/scripts/install-peer.ps1">Select a provisioned Node ID to see the commands.</pre>
+                <p>Requires Python 3.11–3.14. On the target peer, run the script or commands and paste
+                   the peer key when prompted.</p>
+                <pre id="recruit-cmd-windows">Select a provisioned Node ID to see the commands.</pre>
                 <button id="copy-windows-command" class="btn btn-sm" disabled onclick="copyText(document.getElementById('recruit-cmd-windows').textContent, 'windows-cmd-msg')">📋 Copy PowerShell commands</button>
                 <button id="download-windows-script" type="button" class="btn btn-sm" disabled
                         onclick="downloadPowerShellScript()">Download .ps1</button>
                 <span id="windows-cmd-msg" role="status"></span>
-                {% else %}
-<pre id="recruit-cmd-windows">irm {{ repo_url }}/raw/master/scripts/install-peer.ps1 | iex</pre>
-                <button class="btn btn-sm" onclick="copyText(document.getElementById('recruit-cmd-windows').innerText)">📋 Copy</button>
-                <span style="font-size: 11px; color: var(--animus-text-dim); margin-left: 8px;">
-                    Run in PowerShell. Installs Python via winget if missing, registers a Scheduled Task at logon.
-                </span>
-                {% endif %}
             </div>
 
             <div class="recruit-pane" data-pane="zip"{% if not per_node_keys %} style="display:none;"{% endif %}>
                 <p style="margin-top: 12px; font-size: 13px; color: var(--animus-text-dim);">
-                    Generate a <strong>self-contained installer kit</strong> with the hub URL, HMAC
-                    secret and a <code>node_id</code> already baked in. Reusing a known ID makes the
-                    same ZIP an idempotent update/repair kit, with alias or hostname resolved from
-                    the peer registry. No source code — just the wrapper scripts. Works for shells <em>and</em> for GitHub Copilot in VS Code
-                    (read <code>COPILOT.md</code> inside the ZIP).
+                    The ZIP contains the Hub URL and peer key for the selected Node ID.
+                    It downloads the package and dependencies from this Hub. Reuse the same Node ID
+                    to update or repair an existing peer.
                 </p>
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0;">
                     <div>
@@ -174,8 +163,8 @@
                 </ol>
                 <div style="margin-top: 10px; padding: 8px 10px; background: rgba(0, 212, 255, 0.05);
                             border-left: 3px solid var(--animus-glow); border-radius: 4px; font-size: 12px; color: var(--animus-text-dim);">
-                    🤖  No shell access? Open the extracted folder in VS Code and ask Copilot:
-                    <em>"Follow COPILOT.md to install the Animus peer using values from peer.env."</em>
+                    For automated installs, run the script in the extracted folder without reading
+                    or sharing the contents of <code>peer.env</code>.
                 </div>
             </div>
         </div>
@@ -222,7 +211,7 @@
 let revealAttempt = 0;
 function selectPeer() {
     clearRevealedSecret();
-    updatePowerShellCommand();
+    updateInstallCommands();
 }
 async function createPeer(event) {
     event.preventDefault();
@@ -270,33 +259,43 @@ function clearRevealedSecret() {
     document.getElementById('recruit-secret-msg').textContent = '';
     document.getElementById('kit-msg').textContent = '';
 }
-function updatePowerShellCommand() {
+function updateInstallCommands() {
     const output = document.getElementById('recruit-cmd-windows');
     const id = document.getElementById('kit-node-id').value;
+    const hub = document.getElementById('recruit-hub').value.replace(/\/+$/, '');
+    const ready = Boolean(id) || {{ 'false' if per_node_keys else 'true' }};
     const quote = value => "'" + value.replaceAll("'", "''") + "'";
-    document.getElementById('copy-windows-command').disabled = !id;
-    document.getElementById('download-windows-script').disabled = !id;
+    const bashQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+    const prompt = 'Select a provisioned Node ID to see the commands.';
+    document.getElementById('copy-linux-command').disabled = !ready;
+    document.getElementById('linux-cmd-msg').textContent = '';
+    document.getElementById('recruit-cmd-linux').textContent = ready
+        ? "(set -o pipefail; curl --proto '=https' -fsS " + bashQuote(hub + '/api/peers/bootstrap/install.sh')
+            + ' | ANIMUS_HUB_URL=' + bashQuote(hub) + ' ANIMUS_NODE_ID=' + bashQuote(id) + ' bash)'
+        : prompt;
+    document.getElementById('copy-windows-command').disabled = !ready;
+    document.getElementById('download-windows-script').disabled = !ready;
     document.getElementById('windows-cmd-msg').textContent = '';
-    output.textContent = id ? [
+    output.textContent = ready ? [
         '& {',
         '    if ($env:ANIMUS_SERVER_SECRET) { throw "Open PowerShell without a preloaded Animus key." }',
         '    $env:ANIMUS_NODE_ID = ' + quote(id),
-        '    $env:ANIMUS_HUB_URL = ' + quote(document.getElementById('recruit-hub').value),
+        '    $env:ANIMUS_HUB_URL = ' + quote(hub),
         '    $installer = Join-Path $env:TEMP ("animus-install-peer-{0}.ps1" -f [guid]::NewGuid())',
         '    try {',
-        '        Invoke-RestMethod ' + quote(output.dataset.installer) + ' -ErrorAction Stop |',
-        '            Set-Content -LiteralPath $installer -Encoding UTF8 -ErrorAction Stop',
+        '        Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri ' +
+            quote(hub + '/api/peers/bootstrap/install.ps1') + ' -OutFile $installer -ErrorAction Stop',
         '        & $installer',
         '    } finally {',
         '        Remove-Item -LiteralPath $installer -ErrorAction SilentlyContinue',
         '    }',
         '}'
-    ].join('\n') : 'Select a provisioned Node ID to see the commands.';
+    ].join('\n') : prompt;
 }
 function downloadPowerShellScript() {
-    const id = document.getElementById('kit-node-id').value;
+    const id = document.getElementById('kit-node-id').value || 'new';
     const command = document.getElementById('recruit-cmd-windows').textContent;
-    if (id) downloadFile(new Blob(['\uFEFF', command], {type: 'text/plain'}), 'animus-peer-' + id + '.ps1');
+    downloadFile(new Blob(['\uFEFF', command], {type: 'text/plain'}), 'animus-peer-' + id + '.ps1');
 }
 function downloadFile(blob, filename) {
     const objectUrl = URL.createObjectURL(blob);
@@ -400,6 +399,7 @@ async function downloadInstallerZip(button, msg, id, name = '') {
         button.disabled = false;
     }
 }
+updateInstallCommands();
 </script>
 
 <!-- Connected Peers -->

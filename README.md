@@ -108,9 +108,9 @@ flowchart TB
 
 #### Opção A — Self-install ZIP (recomendada)
 
-No hub, abra **`/admin/peers`** → aba **📦 Self-install ZIP** → clique em
-**Generate Installer ZIP**. O ZIP gerado (~8 KB) já vem com o `hub_url`,
-`server_secret` e um `node_id` novo embutidos em `peer.env`.
+No Hub, abra **`/admin/peers`**, crie ou selecione o Node ID e use **Download
+Installer ZIP**. O ZIP contém a URL do Hub e a chave daquele peer. Para
+manutenção ou troca da chave local, selecione o Node ID existente.
 
 Na máquina alvo:
 
@@ -123,14 +123,17 @@ unzip animus-peer-<id>.zip && cd animus-peer-<id>
 # extrair o ZIP, então duplo-clique em install.bat (sem UAC)
 ```
 
-Sem prompts — o kit já sabe tudo e instala Python 3.13/Git no escopo do usuário
-quando necessário. Inclui `COPILOT.md`: passo-a-passo para o
-GitHub Copilot fazer a instalação manual em VS Code quando o shell estiver
-restrito.
+O peer precisa de CPython 64 bits 3.11 a 3.14 com suporte a ambientes virtuais.
+O instalador baixa o pacote e as dependências do Hub e confere o SHA-256. Se o
+Hub usa Microsoft Entra ID, autorize a instalação no navegador com uma conta
+habilitada. Em máquinas sem navegador, abra o link apresentado em outro
+dispositivo. Guarde o ZIP como uma credencial.
 
-#### Opção B — One-liner (irm | iex / curl | bash)
+#### Opção B — PowerShell ou curl
 
-Veja a aba **🐧 Linux/macOS** ou **🪟 Windows (PowerShell)** no `/admin/peers`.
+Use a aba **🐧 Linux/macOS** ou **🪟 Windows (PowerShell)** no mesmo painel.
+O comando usa a API do Hub e solicita a chave do peer. O PowerShell também pode
+ser baixado como arquivo `.ps1`.
 
 #### Opção C — Editable / dev install
 

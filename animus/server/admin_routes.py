@@ -1007,7 +1007,6 @@ async def peers_page(
 
     # Public hub URL preferred (falls back to request host)
     hub_url = config.hub_url or f"https://{request.url.netloc}"
-    repo_url = "https://github.com/GuilhermeP96/animus"
     registry = config.server_peer_keys_file
     node_ids = []
     registry_unavailable = False
@@ -1029,7 +1028,6 @@ async def peers_page(
         "peer_stats": connected,
         "historical_peers": historical,
         "hub_url": hub_url,
-        "repo_url": repo_url,
         "per_node_keys": registry is not None,
         "provisioned_node_ids": node_ids,
         "registry_unavailable": registry_unavailable,
@@ -1072,6 +1070,7 @@ _INSTALLER_KIT_DIR = Path(__file__).parent / "installer_kit"
 # Files copied into the ZIP. Each goes through {{PLACEHOLDER}} substitution.
 _INSTALLER_KIT_FILES = (
     "peer.env",
+    "bootstrap.py",
     "install.sh",
     "install.ps1",
     "install.bat",
@@ -1141,11 +1140,12 @@ def _provisioned_peer_secret(request: Request, session: AdminSession | None, nod
 
 
 def _installer_response(
-    request: Request, node_id: str, node_name: str, os_name: str = "", *, session: AdminSession | None = None
+    request: Request, node_id: str, node_name: str, os_name: str = "", *,
+    session: AdminSession | None = None, peer_key: str | None = None,
 ) -> StreamingResponse:
     """Render the idempotent install/update kit for one resolved peer."""
     config = get_config()
-    secret = _provisioned_peer_secret(request, session, node_id)
+    secret = peer_key or _provisioned_peer_secret(request, session, node_id)
     if not _INSTALLER_KIT_DIR.is_dir():
         raise HTTPException(status_code=500, detail="installer_kit templates missing")
 
@@ -1159,8 +1159,6 @@ def _installer_response(
         "{{NODE_ID}}": node_id,
         "{{NODE_NAME}}": node_name,
         "{{OS_NAME}}": _safe_peer_value(os_name, "unknown"),
-        "{{REPO_URL}}": "https://github.com/GuilhermeP96/animus.git",
-        "{{BRANCH}}": "master",
         "{{GENERATED_AT}}": generated_at,
     }
 

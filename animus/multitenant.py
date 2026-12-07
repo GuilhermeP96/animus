@@ -201,7 +201,8 @@ CREATE TABLE IF NOT EXISTS peer_login_requests (
     node_id TEXT NOT NULL,
     node_name TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    approved_user TEXT
+    approved_user TEXT,
+    purpose TEXT NOT NULL DEFAULT 'enrollment'
 );
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
@@ -241,6 +242,8 @@ def ensure_multitenant_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(_MULTITENANT_TABLES)
     if "workspace_ids" not in _table_columns(conn, "connector_workspaces"):
         conn.execute("ALTER TABLE connector_workspaces ADD COLUMN workspace_ids TEXT")
+    if "purpose" not in _table_columns(conn, "peer_login_requests"):
+        conn.execute("ALTER TABLE peer_login_requests ADD COLUMN purpose TEXT NOT NULL DEFAULT 'enrollment'")
     existing = _table_columns(conn, "memories")
     for name, ddl in _MEMORY_COLUMNS:
         if name not in existing:
