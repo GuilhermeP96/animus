@@ -1,6 +1,7 @@
 # Animus peer installer
 
 Extract the entire ZIP on the intended peer. It requires 64-bit CPython 3.11–3.14 with virtual environment support.
+The Hub's default bundles cover Windows and Linux x86-64 and macOS on Apple Silicon.
 
 - Windows: run `install.bat` or run `install.ps1` in PowerShell.
 - Linux or macOS: run `bash install.sh`.

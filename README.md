@@ -124,6 +124,7 @@ unzip animus-peer-<id>.zip && cd animus-peer-<id>
 ```
 
 O peer precisa de CPython 64 bits 3.11 a 3.14 com suporte a ambientes virtuais.
+Os pacotes padrão cobrem Windows e Linux x86-64 e macOS com Apple Silicon.
 O instalador baixa o pacote e as dependências do Hub e confere o SHA-256. Se o
 Hub usa Microsoft Entra ID, autorize a instalação no navegador com uma conta
 habilitada. Em máquinas sem navegador, abra o link apresentado em outro

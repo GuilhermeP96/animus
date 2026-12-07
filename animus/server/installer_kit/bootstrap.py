@@ -121,6 +121,8 @@ def download_bundle(env, directory):
                     actual.update(chunk)
                     stream.write(chunk)
     except HTTPError as exc:
+        if exc.code == 503 and exc.url == url:
+            raise ValueError(f"The Hub does not have an installer bundle for {bundle_target()}.") from None
         raise ValueError(f"The Hub returned HTTP {exc.code}. Check the peer key and Datano authorization.") from None
     if not hmac.compare_digest(actual.hexdigest(), expected):
         raise ValueError("The Animus bundle checksum did not match.")
