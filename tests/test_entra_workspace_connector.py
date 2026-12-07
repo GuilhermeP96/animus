@@ -145,6 +145,10 @@ def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, mon
         peer_env = kit.read("peer.env").decode("utf-8")
         assert body["node_id"] in peer_env and key in peer_env
         assert "install.ps1" in kit.namelist()
+        assert kit.testzip() is None
+        assert kit.read("AnimusPeerSetup.exe") == executable
+        assert kit.getinfo("AnimusPeerSetup.exe").compress_type == zipfile.ZIP_STORED
+        assert kit.read("AnimusPeerSetup.sha256").decode().strip() == digest
     revealed = client.post("/admin/api/peers/secret", params=body)
     assert revealed.json() == {"secret": key}
     assert revealed.headers["Cache-Control"] == "no-store"
@@ -153,6 +157,11 @@ def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, mon
     assert client.get(setup).status_code == 403
     assert client.post("/admin/api/peers", json={"node_id": "second-peer"}, headers=origin).status_code == 403
     assert client.get(path, params=body).status_code == 409
+    monkeypatch.setattr(admin_routes, "peer_secret", lambda config, node_id: key if node_id == "enrolled-peer" else "")
+    legacy = client.get(path, params={"node_id": "enrolled-peer"})
+    assert legacy.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(legacy.content)) as kit:
+        assert "AnimusPeerSetup.exe" not in kit.namelist()
 
 
 def test_entra_owner_login_preserves_identity_and_enrolled_peers(provisioned_hub, hub_config, engine):

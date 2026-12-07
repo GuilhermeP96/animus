@@ -7,7 +7,6 @@ from .peer_keys import peer_secret, provisioned_peer_ids
 from ..indexer.engine import StatsUnavailable
 from ..multitenant import DEFAULT_USER_ID
 
-import io
 import hmac
 import json
 import logging
@@ -1052,10 +1051,7 @@ def _peer_owner_engine(request: Request, session: AdminSession):
 _WINDOWS_SETUP_DIR = Path("/opt/animus-peer-setup")
 
 
-@router.get("/admin/api/peers/setup.exe", include_in_schema=False)
-async def peer_setup_exe(request: Request, session: AdminSession = Depends(require_admin)):
-    if _peer_owner_engine(request, session) is None:
-        raise HTTPException(status_code=403, detail="Sign in as the Datano Hub owner")
+def _windows_setup_artifact() -> tuple[Path, str] | None:
     directory = _WINDOWS_SETUP_DIR
     artifact = directory / "AnimusPeerSetup.exe"
     try:
@@ -1063,7 +1059,18 @@ async def peer_setup_exe(request: Request, session: AdminSession = Depends(requi
     except (OSError, UnicodeError):
         digest = ""
     if not artifact.is_file() or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        return None
+    return artifact, digest
+
+
+@router.get("/admin/api/peers/setup.exe", include_in_schema=False)
+async def peer_setup_exe(request: Request, session: AdminSession = Depends(require_admin)):
+    if _peer_owner_engine(request, session) is None:
+        raise HTTPException(status_code=403, detail="Sign in as the Datano Hub owner")
+    setup = _windows_setup_artifact()
+    if setup is None:
         raise HTTPException(status_code=503, detail="Windows installer unavailable on this Hub")
+    artifact, digest = setup
     return FileResponse(
         artifact, filename=artifact.name, media_type="application/octet-stream",
         headers={"Cache-Control": "private, no-store", "X-Animus-Package-SHA256": digest},
@@ -1100,6 +1107,25 @@ _INSTALLER_KIT_FILES = (
 )
 # Files that should be marked executable in the ZIP (POSIX mode 0o755).
 _INSTALLER_KIT_EXEC = {"install.sh"}
+
+
+class _ZipOutput:
+    """Unseekable ZIP sink with at most one streamed chunk buffered."""
+
+    def __init__(self):
+        self.pending = bytearray()
+
+    def write(self, data):
+        self.pending.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def take(self) -> bytes:
+        chunk = bytes(self.pending)
+        self.pending.clear()
+        return chunk
 
 
 def _safe_peer_value(value: str | None, fallback: str) -> str:
@@ -1167,6 +1193,9 @@ def _installer_response(
     """Render the idempotent install/update kit for one resolved peer."""
     config = get_config()
     secret = peer_key or _provisioned_peer_secret(request, session, node_id)
+    windows_setup = (
+        _windows_setup_artifact() if session is not None and _peer_owner_engine(request, session) is not None else None
+    )
     if not _INSTALLER_KIT_DIR.is_dir():
         raise HTTPException(status_code=500, detail="installer_kit templates missing")
 
@@ -1188,33 +1217,40 @@ def _installer_response(
             body = body.replace(key, val)
         return body
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for fname in _INSTALLER_KIT_FILES:
-            src = _INSTALLER_KIT_DIR / fname
-            if not src.is_file():
-                logger.warning("installer_kit: missing %s", src)
-                continue
-            # Explorer already creates a directory from the ZIP filename when
-            # using "Extract All". Keep the archive flat to avoid producing
-            # animus-peer-ID/animus-peer-ID on Windows.
-            info = zipfile.ZipInfo(fname)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            now = datetime.now(timezone.utc).timetuple()
-            info.date_time = (
-                now.tm_year, now.tm_mon, now.tm_mday,
-                now.tm_hour, now.tm_min, now.tm_sec,
-            )
-            mode = 0o755 if fname in _INSTALLER_KIT_EXEC else 0o644
-            info.external_attr = (mode & 0xFFFF) << 16
-            body = render(src.read_text(encoding="utf-8"))
-            # Windows PowerShell 5 treats UTF-8 without a BOM as an ANSI code
-            # page. A BOM prevents accented text from corrupting PS syntax.
-            encoding = "utf-8-sig" if src.suffix.lower() == ".ps1" else "utf-8"
-            zf.writestr(info, body.encode(encoding))
-    buf.seek(0)
+    def archive_chunks():
+        output = _ZipOutput()
+        now = datetime.now(timezone.utc).timetuple()[:6]
+        with zipfile.ZipFile(output, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in _INSTALLER_KIT_FILES:
+                src = _INSTALLER_KIT_DIR / fname
+                if not src.is_file():
+                    logger.warning("installer_kit: missing %s", src)
+                    continue
+                # A flat ZIP keeps the EXE and its private configuration together.
+                info = zipfile.ZipInfo(fname, date_time=now)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                mode = 0o755 if fname in _INSTALLER_KIT_EXEC else 0o644
+                info.external_attr = mode << 16
+                body = render(src.read_text(encoding="utf-8"))
+                # Windows PowerShell 5 requires a BOM for UTF-8 scripts.
+                encoding = "utf-8-sig" if src.suffix.lower() == ".ps1" else "utf-8"
+                zf.writestr(info, body.encode(encoding))
+                yield output.take()
+            if windows_setup:
+                executable, digest = windows_setup
+                info = zipfile.ZipInfo(executable.name, date_time=now)
+                info.file_size = executable.stat().st_size
+                # The EXE already embeds compressed archives. Stream it as-is.
+                with executable.open("rb") as source, zf.open(info, mode="w") as target:
+                    while chunk := source.read(1024 * 1024):
+                        target.write(chunk)
+                        yield output.take()
+                zf.writestr("AnimusPeerSetup.sha256", digest + "\n")
+                yield output.take()
+        yield output.take()
+
     return StreamingResponse(
-        buf,
+        archive_chunks(),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="animus-peer-{node_id}.zip"',

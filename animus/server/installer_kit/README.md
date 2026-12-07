@@ -1,14 +1,17 @@
 # Animus peer installer
 
-Extract the entire ZIP on the intended peer. It requires 64-bit CPython 3.11–3.14 with virtual environment support.
+Extract the entire ZIP on the intended peer. Keep the installer and
+`peer.env` in the same folder.
 The Hub's default bundles cover Windows and Linux x86-64 and macOS on Apple Silicon.
 
-- Windows: run `install.bat` or run `install.ps1` in PowerShell.
-- Linux or macOS: run `bash install.sh`.
+- Windows x64: run `AnimusPeerSetup.exe` if it is included. It includes Python
+  and the Animus dependencies, and automatically reads `peer.env`.
+- Windows ZIP without the EXE: run `install.bat` with 64-bit CPython 3.11–3.14.
+- Linux or macOS: run `bash install.sh` with 64-bit CPython 3.11–3.14.
 
-The installer authenticates with the configured Hub and checks the download's
-SHA-256 before changing the peer. The Hub supplies the Animus wheel and its
-dependencies. The peer installs them from the local bundle.
+The installer authenticates with the configured Hub and verifies the package
+before changing the peer. The EXE installs its own embedded package. The shell
+installers download their packages from the Hub.
 
 If the Hub is configured with Microsoft Entra ID, approve the installation in
 the browser using an authorized account. On a headless peer, open the printed

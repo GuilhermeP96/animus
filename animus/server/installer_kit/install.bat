@@ -2,10 +2,15 @@
 REM ============================================================================
 REM Animus Peer Installer Kit — Windows double-click entry point
 REM ----------------------------------------------------------------------------
-REM Runs install.ps1 with the installed Python. peer.env provides configuration.
+REM Prefer the bundled Windows installer. Legacy ZIPs use install.ps1.
 REM ============================================================================
 setlocal
 cd /d "%~dp0"
+
+if exist "%~dp0AnimusPeerSetup.exe" (
+    "%~dp0AnimusPeerSetup.exe"
+    exit /b
+)
 
 set "PS1_FILE=%~dp0install.ps1"
 REM Older ZIPs contained an extra animus-peer-* directory. Prefer the complete
