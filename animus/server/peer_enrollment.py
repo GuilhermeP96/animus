@@ -6,31 +6,92 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from ..multitenant import AUTH_ENTRA_OIDC, DEFAULT_INSTANCE_ID, user_for_node, log_audit
-from .admin_auth import get_current_admin, get_current_session
+from .admin_auth import AdminSession, get_current_admin, get_current_session, require_admin
 from .admin_routes import _entra_available, templates
 from .app import get_config, get_engine
 from .connector_api import _require_owner
 from .instances import peer_secret_for_instance
+from .peer_keys import reserved_peer_ids
 
 router = APIRouter()
 _TTL_SECONDS = 600
 _NO_STORE = {"Cache-Control": "no-store"}
 
+_ACTIVE_PEER_KEYS = (
+    " FROM account_peer_keys k JOIN users u ON u.id = k.user_id"
+    " JOIN node_users n ON n.node_id = k.node_id AND n.user_id = k.user_id"
+    " WHERE n.instance_id = ? AND u.disabled_at IS NULL"
+)
 
-def managed_peer_key(engine, node_id: str) -> str:
+
+def managed_peer_key(engine, node_id: str, *, user_id: str | None = None) -> str:
     with engine._lock:
         row = engine.conn.execute(
-            "SELECT k.secret FROM account_peer_keys k JOIN users u ON u.id = k.user_id"
-            " JOIN node_users n ON n.node_id = k.node_id AND n.user_id = k.user_id"
-            " WHERE k.node_id = ? AND n.instance_id = ? AND u.disabled_at IS NULL",
-            (node_id, DEFAULT_INSTANCE_ID),
+            "SELECT k.secret" + _ACTIVE_PEER_KEYS + " AND k.node_id = ? AND (? IS NULL OR k.user_id = ?)",
+            (DEFAULT_INSTANCE_ID, node_id, user_id, user_id),
         ).fetchone()
     return row[0] if row else ""
+
+
+def managed_peer_ids(engine, user_id: str) -> list[str]:
+    with engine._lock:
+        rows = engine.conn.execute(
+            "SELECT k.node_id" + _ACTIVE_PEER_KEYS + " AND k.user_id = ?",
+            (DEFAULT_INSTANCE_ID, user_id),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+class CreatePeer(BaseModel):
+    node_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+@router.post("/admin/api/peers")
+def create_peer(request: Request, data: CreatePeer, session: AdminSession = Depends(require_admin)):
+    """Reserve a new identity and generate its key without modifying operator files."""
+    _configured(request)
+    engine = _require_owner(request, session)
+    hub_origin = urlsplit(get_config().entra_redirect_uri).netloc
+    if request.headers.get("origin") != f"https://{hub_origin}":
+        raise HTTPException(status_code=403, detail="Invalid creation origin")
+    try:
+        reserved = reserved_peer_ids(get_config().server_peer_keys_file)
+    except (OSError, ValueError, TypeError):
+        raise HTTPException(status_code=503, detail="Peer credential registry unavailable") from None
+    node_id = data.node_id
+    if node_id in reserved:
+        raise HTTPException(status_code=409, detail="This Node ID is reserved. Choose a new one.")
+
+    with engine._lock, engine.conn:
+        existing = engine.conn.execute(
+            "SELECT 1" + _ACTIVE_PEER_KEYS + " AND k.user_id = ? AND k.node_id = ?",
+            (DEFAULT_INSTANCE_ID, session.user_id, node_id),
+        ).fetchone()
+        if existing:
+            return JSONResponse({"node_id": node_id}, headers=_NO_STORE)
+        used = engine.conn.execute(
+            "SELECT 1 FROM node_users WHERE instance_id = ? AND node_id = ?"
+            " UNION ALL SELECT 1 FROM account_peer_keys WHERE node_id = ?"
+            " UNION ALL SELECT 1 FROM memories WHERE source_node = ? LIMIT 1",
+            (DEFAULT_INSTANCE_ID, node_id, node_id, node_id),
+        ).fetchone()
+        if used:
+            raise HTTPException(status_code=409, detail="This Node ID is already in use. Choose a new one.")
+        engine.conn.execute(
+            "INSERT INTO node_users (instance_id,node_id,user_id) VALUES (?, ?, ?)",
+            (DEFAULT_INSTANCE_ID, node_id, session.user_id),
+        )
+        engine.conn.execute(
+            "INSERT INTO account_peer_keys (node_id,user_id,secret) VALUES (?, ?, ?)",
+            (node_id, session.user_id, secrets.token_urlsafe(48)),
+        )
+        log_audit(engine.conn, session.user_id, "peer.account.create", detail=node_id)
+    return JSONResponse({"node_id": node_id}, status_code=201, headers=_NO_STORE)
 
 
 class PeerLoginStart(BaseModel):

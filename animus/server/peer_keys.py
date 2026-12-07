@@ -13,7 +13,7 @@ from ..network.crypto import secret_is_revoked
 
 
 @lru_cache(maxsize=4)
-def _read_registry(path: str, inode: int, modified: int, size: int) -> dict[str, str]:
+def _read_registry(path: str, inode: int, modified: int, size: int) -> tuple[dict[str, str], frozenset[str]]:
     del inode, modified, size  # File identity invalidates the bounded parse cache.
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     with os.fdopen(fd, 'rb') as stream:
@@ -37,7 +37,7 @@ def _read_registry(path: str, inode: int, modified: int, size: int) -> dict[str,
         keys[node] = secret
     if not keys:
         raise ValueError('Peer registry has no enabled credentials')
-    return keys
+    return keys, frozenset(data['peers'])
 
 
 def peer_secret(config: AnimusConfig, node_id: str) -> str:
@@ -48,16 +48,27 @@ def peer_secret(config: AnimusConfig, node_id: str) -> str:
     return secret if secret and not secret_is_revoked(secret) else ''
 
 
-def _configured_peer_keys(path: Path) -> dict[str, str]:
+def _configured_registry(path: Path) -> tuple[dict[str, str], frozenset[str]]:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid not in {0, os.getuid()}:
         raise ValueError('Peer registry must remain a private operator-owned regular file')
     return _read_registry(str(path), info.st_ino, info.st_mtime_ns, info.st_size)
 
 
+def _configured_peer_keys(path: Path) -> dict[str, str]:
+    keys, _ = _configured_registry(path)
+    return keys
+
+
 def provisioned_peer_ids(path: Path) -> list[str]:
     """Return enabled identities for the admin picker, without their keys."""
     return sorted(_configured_peer_keys(path))
+
+
+def reserved_peer_ids(path: Path) -> frozenset[str]:
+    """Reserve disabled legacy identities as well as active ones."""
+    _, nodes = _configured_registry(path)
+    return nodes
 
 
 def insecure_local_test(config: AnimusConfig) -> bool:

@@ -31,18 +31,34 @@
     <div class="card-body">
         <p style="margin-top: 0; color: var(--animus-text-dim); font-size: 13px;">
             {% if per_node_keys %}
-            Select a provisioned Node ID below, then download its ZIP or use PowerShell.
-            For a new machine whose ID is missing, ask the Hub operator to provision it first.
+            Create a Node ID for a new machine or select an existing peer to download its kit.
             {% else %}
             Auth uses a single shared HMAC secret. Reveal it below, copy, then run the
             installer on the new machine — it will prompt for the secret, register the
             node and start the daemon automatically.
             {% endif %}
         </p>
+        {% if can_create_peer %}
+        <form id="create-peer-form" class="peer-create" onsubmit="createPeer(event)">
+            <div>
+                <label for="new-peer-id">New Node ID</label>
+                <input id="new-peer-id" name="node_id" type="text" maxlength="128" required
+                       autocomplete="off" placeholder="e.g. macbook-laura"
+                       aria-describedby="new-peer-hint" />
+            </div>
+            <button type="submit" class="btn">Create peer</button>
+        </form>
+        <p id="new-peer-hint">Start with a letter or number. Use letters, numbers, periods, underscores or hyphens.</p>
+        <p id="create-peer-msg" role="status"></p>
+        {% elif peer_creation_requires_sso %}
+        <p>Sign in with Datano as the Hub owner to create a peer.</p>
+        {% elif per_node_keys and not registry_unavailable %}
+        <p>Ask the Hub operator to provision a Node ID for a new machine.</p>
+        {% endif %}
         <div style="margin: 10px 0;">
             {% if per_node_keys %}
             <label for="kit-node-id">Node ID</label>
-            <select id="kit-node-id" onchange="clearRevealedSecret(); updatePowerShellCommand()">
+            <select id="kit-node-id" onchange="selectPeer()">
                 <option value="">Select a provisioned Node ID</option>
                 {% for node_id in provisioned_node_ids %}
                 <option value="{{ node_id }}">{{ node_id }}</option>
@@ -118,6 +134,8 @@
                    the target peer. When prompted for the HMAC key, paste it from Reveal → Copy.</p>
                 <pre id="recruit-cmd-windows" data-installer="{{ repo_url | replace('github.com', 'raw.githubusercontent.com') }}/master/scripts/install-peer.ps1">Select a provisioned Node ID to see the commands.</pre>
                 <button id="copy-windows-command" class="btn btn-sm" disabled onclick="copyText(document.getElementById('recruit-cmd-windows').textContent, 'windows-cmd-msg')">📋 Copy PowerShell commands</button>
+                <button id="download-windows-script" type="button" class="btn btn-sm" disabled
+                        onclick="downloadPowerShellScript()">Download .ps1</button>
                 <span id="windows-cmd-msg" role="status"></span>
                 {% else %}
 <pre id="recruit-cmd-windows">irm {{ repo_url }}/raw/master/scripts/install-peer.ps1 | iex</pre>
@@ -178,6 +196,9 @@
 </div>
 
 <style>
+  .peer-create { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .peer-create label { display: block; }
+  #new-peer-hint, #create-peer-msg { color: var(--animus-text-dim); font-size: 12px; }
   .recruit-tab {
     background: transparent; border: 0; color: var(--animus-text-dim);
     padding: 8px 14px; font-size: 12px; cursor: pointer;
@@ -199,6 +220,48 @@
 
 <script>
 let revealAttempt = 0;
+function selectPeer() {
+    clearRevealedSecret();
+    updatePowerShellCommand();
+}
+async function createPeer(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const input = form.elements.node_id;
+    const button = form.querySelector('button');
+    const msg = document.getElementById('create-peer-msg');
+    const nodeId = input.value.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(nodeId)) {
+        msg.textContent = 'Enter a valid Node ID.';
+        input.focus();
+        return;
+    }
+    button.disabled = true;
+    input.readOnly = true;
+    msg.textContent = 'Creating peer…';
+    try {
+        const response = await fetch('/admin/api/peers', {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({node_id: nodeId})
+        });
+        await requireSuccessfulResponse(response);
+        const peer = await response.json();
+        const picker = document.getElementById('kit-node-id');
+        if (!Array.from(picker.options).some(option => option.value === peer.node_id)) {
+            picker.add(new Option(peer.node_id, peer.node_id));
+        }
+        picker.value = peer.node_id;
+        selectPeer();
+        form.reset();
+        msg.textContent = 'Peer selected. Download its ZIP or open Windows (PowerShell).';
+    } catch (e) {
+        msg.textContent = e.message;
+    } finally {
+        button.disabled = false;
+        input.readOnly = false;
+    }
+}
 function clearRevealedSecret() {
     revealAttempt++;
     const input = document.getElementById('recruit-secret');
@@ -212,6 +275,7 @@ function updatePowerShellCommand() {
     const id = document.getElementById('kit-node-id').value;
     const quote = value => "'" + value.replaceAll("'", "''") + "'";
     document.getElementById('copy-windows-command').disabled = !id;
+    document.getElementById('download-windows-script').disabled = !id;
     document.getElementById('windows-cmd-msg').textContent = '';
     output.textContent = id ? [
         '& {',
@@ -228,6 +292,21 @@ function updatePowerShellCommand() {
         '    }',
         '}'
     ].join('\n') : 'Select a provisioned Node ID to see the commands.';
+}
+function downloadPowerShellScript() {
+    const id = document.getElementById('kit-node-id').value;
+    const command = document.getElementById('recruit-cmd-windows').textContent;
+    if (id) downloadFile(new Blob(['\uFEFF', command], {type: 'text/plain'}), 'animus-peer-' + id + '.ps1');
+}
+function downloadFile(blob, filename) {
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 async function requireSuccessfulResponse(response) {
     if (response.ok) return;
@@ -311,14 +390,7 @@ async function downloadInstallerZip(button, msg, id, name = '') {
         if (res.headers.get('Content-Type') !== 'application/zip' || !filename) {
             throw new Error('The Hub did not return an installer ZIP.');
         }
-        const objectUrl = URL.createObjectURL(await res.blob());
-        const a = document.createElement('a');
-        a.href = objectUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        downloadFile(await res.blob(), filename);
         msg.style.color = 'var(--animus-green, #3fb950)';
         msg.textContent = 'Download requested. Check your browser downloads.';
     } catch (e) {

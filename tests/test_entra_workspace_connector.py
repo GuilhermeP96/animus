@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+import zipfile
 
 import jwt
 import httpx
@@ -91,6 +93,51 @@ def _login(client, mint, *, state_override=None, peer_code="", **claims):
     return client.get("/login/entra/callback", params={
         "code": mint(**claims), "state": state_override or params["state"][0],
     })
+
+
+def test_owner_creates_and_downloads_for_a_new_peer(provisioned_hub, engine, monkeypatch):
+    client, mint = provisioned_hub
+    path = "/admin/api/peers"
+    origin = {"Origin": "https://testserver"}
+    body = {"node_id": "new-peer"}
+    monkeypatch.setattr(peer_enrollment, "reserved_peer_ids", lambda path: {"enrolled-peer", "disabled-peer"})
+    monkeypatch.setattr(admin_routes, "peer_secret", lambda config, node_id: "")
+
+    assert client.post(path, json=body, headers=origin).status_code == 401
+    assert _login(client, mint).status_code == 302
+    assert 'id="create-peer-form"' in client.get("/admin/peers").text
+    assert client.post(path, json=body, headers={"Origin": "https://other.test"}).status_code == 403
+    assert client.post(path, json={"node_id": "../invalid"}, headers=origin).status_code == 422
+    assert client.post(path, json={"node_id": "disabled-peer"}, headers=origin).status_code == 409
+
+    created = client.post(path, json=body, headers=origin)
+    assert created.status_code == 201
+    assert created.json() == body
+    key = peer_enrollment.managed_peer_key(engine, body["node_id"])
+    assert key
+    assert client.post(path, json=body, headers=origin).status_code == 200
+    assert peer_enrollment.managed_peer_key(engine, body["node_id"]) == key
+
+    page = client.get("/admin/peers").text
+    assert '<option value="new-peer">new-peer</option>' in page
+    assert 'id="download-windows-script"' in page
+    assert key not in page
+    path = "/admin/api/peers/installer.zip"
+    assert client.head(path, params=body).status_code == 204
+    downloaded = client.get(path, params=body)
+    assert downloaded.status_code == 200
+    assert downloaded.headers["Cache-Control"] == "no-store"
+    with zipfile.ZipFile(io.BytesIO(downloaded.content)) as kit:
+        peer_env = kit.read("peer.env").decode("utf-8")
+        assert body["node_id"] in peer_env and key in peer_env
+        assert "install.ps1" in kit.namelist()
+    revealed = client.post("/admin/api/peers/secret", params=body)
+    assert revealed.json() == {"secret": key}
+    assert revealed.headers["Cache-Control"] == "no-store"
+
+    client.cookies.set(admin_auth.SESSION_COOKIE, admin_auth.create_session_token("legacy"))
+    assert client.post("/admin/api/peers", json={"node_id": "second-peer"}, headers=origin).status_code == 403
+    assert client.get(path, params=body).status_code == 409
 
 
 def test_entra_owner_login_preserves_identity_and_enrolled_peers(provisioned_hub, hub_config, engine):

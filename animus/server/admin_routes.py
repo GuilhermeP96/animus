@@ -5,6 +5,7 @@ from __future__ import annotations
 from starlette.concurrency import run_in_threadpool
 from .peer_keys import peer_secret, provisioned_peer_ids
 from ..indexer.engine import StatsUnavailable
+from ..multitenant import DEFAULT_USER_ID
 
 import io
 import hmac
@@ -1010,11 +1011,17 @@ async def peers_page(
     registry = config.server_peer_keys_file
     node_ids = []
     registry_unavailable = False
+    owner_engine = _peer_owner_engine(request, session)
     if registry is not None:
         try:
             node_ids = await run_in_threadpool(provisioned_peer_ids, Path(registry))
         except (OSError, ValueError, TypeError):
             registry_unavailable = True
+        if owner_engine is not None and not registry_unavailable:
+            from .peer_enrollment import managed_peer_ids
+
+            managed_ids = await run_in_threadpool(managed_peer_ids, owner_engine, session.user_id)
+            node_ids = sorted(set(node_ids).union(managed_ids))
 
     return templates.TemplateResponse(request, "peers.html", {
         "session": session,
@@ -1026,11 +1033,27 @@ async def peers_page(
         "per_node_keys": registry is not None,
         "provisioned_node_ids": node_ids,
         "registry_unavailable": registry_unavailable,
+        "can_create_peer": owner_engine is not None and not registry_unavailable,
+        "peer_creation_requires_sso": registry is not None and owner_engine is None and _entra_available(request),
     })
+
+
+def _peer_owner_engine(request: Request, session: AdminSession):
+    if not _entra_available(request) or session.user_id != DEFAULT_USER_ID:
+        return None
+    from .connector_api import _require_owner
+
+    try:
+        return _require_owner(request, session)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        return None
 
 
 @router.post("/admin/api/peers/secret", name="admin_reveal_secret")
 async def reveal_secret(
+    request: Request,
     node_id: str | None = None,
     session: AdminSession = Depends(require_admin),
 ):
@@ -1038,7 +1061,7 @@ async def reveal_secret(
     config = get_config()
     identity = _require_peer_id(node_id, config) if config.server_peer_keys_file is not None else "admin-provisioning"
     return JSONResponse(
-        {"secret": _provisioned_peer_secret(config, identity)},
+        {"secret": _provisioned_peer_secret(request, session, identity)},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1090,13 +1113,22 @@ def _require_peer_id(node_id: str | None, config=None) -> str:
     return node_id
 
 
-def _provisioned_peer_secret(config, node_id: str) -> str:
+def _provisioned_peer_secret(request: Request, session: AdminSession | None, node_id: str) -> str:
+    config = get_config()
     try:
         secret = peer_secret(config, node_id)
     except (OSError, ValueError, TypeError):
         raise HTTPException(status_code=503, detail="Peer credential registry unavailable. Contact the Hub operator.") from None
     if secret:
         return secret
+    if session is not None:
+        owner_engine = _peer_owner_engine(request, session)
+        if owner_engine is not None:
+            from .peer_enrollment import managed_peer_key
+
+            managed_key = managed_peer_key(owner_engine, node_id, user_id=session.user_id)
+            if managed_key:
+                return managed_key
     ids = _provisioned_ids(config)
     detail = (
         "This Node ID has no enabled key. Ask the Hub operator to provision or enable it."
@@ -1109,11 +1141,11 @@ def _provisioned_peer_secret(config, node_id: str) -> str:
 
 
 def _installer_response(
-    request: Request, node_id: str, node_name: str, os_name: str = ""
+    request: Request, node_id: str, node_name: str, os_name: str = "", *, session: AdminSession | None = None
 ) -> StreamingResponse:
     """Render the idempotent install/update kit for one resolved peer."""
     config = get_config()
-    secret = _provisioned_peer_secret(config, node_id)
+    secret = _provisioned_peer_secret(request, session, node_id)
     if not _INSTALLER_KIT_DIR.is_dir():
         raise HTTPException(status_code=500, detail="installer_kit templates missing")
 
@@ -1191,9 +1223,9 @@ async def installer_zip(
     raw_name = node_name or known.get("node_name") or known.get("hostname")
     nname = _safe_peer_value(raw_name, f"peer-{nid}")
     if request.method == "HEAD":
-        _provisioned_peer_secret(get_config(), nid)
+        _provisioned_peer_secret(request, session, nid)
         return JSONResponse(None, status_code=204, headers={"Cache-Control": "no-store"})
-    return _installer_response(request, nid, nname, str(known.get("os_name") or ""))
+    return _installer_response(request, nid, nname, str(known.get("os_name") or ""), session=session)
 
 
 # ── Settings ──
