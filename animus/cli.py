@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from datetime import date
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
@@ -467,6 +468,29 @@ def obsidian_search(
         raise typer.Exit(1)
     finally:
         engine.close()
+
+
+@obsidian_app.command("decision")
+def obsidian_decision(
+    vault: str = typer.Option(..., "--vault"),
+    workspace: str = typer.Option(..., "--workspace"),
+    origin: str = typer.Option(..., "--origin"),
+    as_of: str = typer.Option(..., "--as-of"),
+    decision_id: str = typer.Option("", "--id"),
+    tags: Optional[list[str]] = typer.Option(None, "--tag"),
+):
+    """Resolve a verified decision for an exact workspace, origin and date."""
+    from .decisions import resolve_decision
+
+    try:
+        result = resolve_decision(
+            AnimusConfig.load(), vault=vault, workspace=workspace, origin=origin,
+            as_of=date.fromisoformat(as_of), decision_id=decision_id, tags=tags,
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"Error: {exc}", markup=False)
+        raise typer.Exit(1) from exc
+    console.print_json(data=result)
 
 
 @app.command()

@@ -61,6 +61,28 @@ de tokens, senhas, chaves de API e chaves privadas, independentemente dos metada
 
 ## Funil de consulta do agente
 
+### Biblioteca de decisões no Peer
+
+Mantenha as revisões aprovadas em arquivos Markdown separados em `Decisions/`,
+na raiz de um vault local configurado. Use o [caso da palestra](examples/decision-library/Decisions/POL-ETL-07-r4.md)
+como modelo de frontmatter. O intervalo inclui `vigente_desde` e exclui
+`vigente_ate`. Ao substituir uma revisão, encerre sua vigência no início da
+revisão seguinte para evitar sobreposição.
+
+```sh
+animus obsidian decision --vault congresso --workspace animus-demo \
+  --origin fonte-b/id-data-valor:en-US@1 --as-of 2026-12-10 \
+  --id POL-ETL-07 --tag tema/normalizacao-de-datas
+```
+
+O MCP local expõe a mesma consulta em `animus_resolve_decision`. Passe revisão e
+SHA-256 ao job e mantenha a evidência associada a esses valores. Origem
+desconhecida, ausência de vigência e regras sobrepostas exigem revisão.
+A resolução usa os arquivos do vault local. A coleta e a sincronização do vault
+seguem as opções do Peer. Para ensaiar, registre o exemplo em um vault isolado.
+
+### Busca de conhecimento
+
 1. Abrir a única entrada `00 - Início`.
 2. Escolher o mapa do projeto.
 3. Usar `animus_obsidian_search`, que pesquisa notas humanas e exportações

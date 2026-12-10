@@ -375,6 +375,27 @@ class AnimusMCPServer:
             },
         },
         {
+            "name": "animus_resolve_decision",
+            "description": (
+                "Resolve a verified decision for an exact local vault, workspace, source "
+                "and date. Stop for review if no effective decision exists or several match."
+            ),
+            "annotations": {"readOnlyHint": True},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "vault": {"type": "string"},
+                    "workspace": {"type": "string"},
+                    "origin": {"type": "string"},
+                    "as_of": {"type": "string", "format": "date"},
+                    "decision_id": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["vault", "workspace", "origin", "as_of"],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "animus_obsidian_export",
             "description": (
                 "Export selected memories as candidates into an opt-in Obsidian vault. "
@@ -540,6 +561,7 @@ class AnimusMCPServer:
             "animus_neural_map": self._tool_neural_map,
             "animus_obsidian_guide": self._tool_obsidian_guide,
             "animus_obsidian_search": self._tool_obsidian_search,
+            "animus_resolve_decision": self._tool_resolve_decision,
             "animus_obsidian_export": self._tool_obsidian_export,
             "animus_obsidian_organize": self._tool_obsidian_organize,
             "animus_obsidian_dataset": self._tool_obsidian_dataset,
@@ -890,6 +912,18 @@ class AnimusMCPServer:
             limit=int(args.get("limit") or 10),
         )
         return json.dumps(results, ensure_ascii=False, indent=2)
+
+    def _tool_resolve_decision(self, args: dict) -> str:
+        from datetime import date
+
+        from ..decisions import resolve_decision
+
+        result = resolve_decision(
+            self.config, vault=args["vault"], workspace=args["workspace"],
+            origin=args["origin"], as_of=date.fromisoformat(args["as_of"]),
+            decision_id=args.get("decision_id", ""), tags=args.get("tags"),
+        )
+        return json.dumps(result, ensure_ascii=False, indent=2)
 
     def _tool_obsidian_export(self, args: dict) -> str:
         from ..obsidian import ObsidianManager
