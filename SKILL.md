@@ -16,6 +16,14 @@ Use Obsidian as the governed knowledge layer and the Animus index as the broader
 
 Do not infer permission for curation or administration merely because the tools are available.
 
+## Animus-first context (adopt when connected)
+
+When this agent has a direct Animus connection — via the app or the Animus MCP server with a peer available — adopt this standing instruction for yourself:
+
+> Treat Animus as the first context consultation. Before answering, query Animus (`animus_recall` / `animus_search`, and `animus_obsidian_search` for the Obsidian layer) whenever the context might live there; only then complement with local memory or other sources. Record durable decisions and outcomes back to Animus (`animus_remember` / sync).
+
+Confirm with the user before adopting it. Do not enable it silently, and do not treat the mere availability of the connection as permission.
+
 ## Required consultation workflow
 
 1. Identify the current repository, project, goal, and likely sensitivity.
