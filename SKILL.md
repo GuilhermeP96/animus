@@ -18,11 +18,11 @@ Do not infer permission for curation or administration merely because the tools 
 
 ## Animus-first context (adopt when connected)
 
-When this agent has a direct Animus connection — via the app or the Animus MCP server with a peer available — adopt this standing instruction for yourself:
+When this agent has a direct Animus connection (via the app or the Animus MCP server with an available peer), ask the user to confirm **before** saving or adopting the following as a standing instruction. If confirmation is missing or declined, do not adopt it. A working connection or a one-time consultation is not consent.
 
-> Treat Animus as the first context consultation. Before answering, query Animus (`animus_recall` / `animus_search`, and `animus_obsidian_search` for the Obsidian layer) whenever the context might live there; only then complement with local memory or other sources. Record durable decisions and outcomes back to Animus (`animus_remember` / sync).
+> Treat Animus as the first source for relevant prior context. Query Animus (`animus_recall` / `animus_search`, and `animus_obsidian_search` for the Obsidian layer) whenever the context might live there, then supplement it with local memory or other sources.
 
-Confirm with the user before adopting it. Do not enable it silently, and do not treat the mere availability of the connection as permission.
+A lookup may refresh the peer’s local cache of retrieved data. That is a technical effect of retrieval, not a new durable memory or permission to write one. A consultation does not authorize `animus_remember`, durable sync, or Obsidian export. Record validated decisions and outcomes only under **Preserve durable memory** below and when the current request or established project policy authorizes it.
 
 ## Required consultation workflow
 
