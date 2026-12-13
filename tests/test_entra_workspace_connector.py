@@ -400,6 +400,33 @@ def test_peer_permission_preserves_inheritance_and_blocks_read_and_write(
     ]
 
 
+def test_workspace_page_reviews_observed_alias_but_refuses_cross_root_collision(provisioned_hub, engine):
+    from animus.workspaces import workspace_target
+
+    client, mint = provisioned_hub
+    assert client.get("/admin/workspaces").status_code == 401
+    assert _login(client, mint).status_code == 302
+    memory = Memory(
+        type=MemoryType.CLAUDE_CHAT, source_node="enrolled-peer", workspace="Curated",
+        metadata={"workspace_alias": "X--", "animus_workspace": {"id": str(uuid4()), "name": "Curated"}},
+    )
+    with engine.conn:
+        workspace_id, _ = workspace_target(engine.conn, DEFAULT_AREA_ID, DEFAULT_USER_ID, memory)
+    page = client.get("/admin/workspaces")
+    assert page.status_code == 200
+    assert "X--" in page.text and "Confirmar alias" in page.text
+    form = {"workspace_id": workspace_id, "node_id": "enrolled-peer", "source_type": "claude_chat",
+            "alias": "X--", "approved": "1"}
+    assert client.post("/admin/workspaces/aliases", data=form).status_code == 303
+    assert "Desativar alias" in client.get("/admin/workspaces").text
+
+    memory.metadata["animus_workspace"] = {"id": str(uuid4()), "name": "Separate"}
+    memory.metadata["workspace_alias"] = "x:"
+    with engine.conn:
+        workspace_target(engine.conn, DEFAULT_AREA_ID, DEFAULT_USER_ID, memory)
+    assert client.post("/admin/workspaces/aliases", data=form).status_code == 409
+
+
 def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned_hub, hub_config, engine):
     client, mint = provisioned_hub
     assert _login(client, mint).status_code == 302

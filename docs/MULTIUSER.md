@@ -78,6 +78,30 @@ copy; old links are invalidated). `mirror_workspace_by_link` creates a
 second workspace that references the origin memories by id
 (`workspace_refs`) — `SELECT COUNT(*) FROM memories` is unchanged.
 
+## Curated roots and tool aliases
+
+Run `animus workspace init PATH --name NAME` on the peer to register the
+actual root in `.animus/workspace.json`. The model supplies the curated
+name and Animus generates the stable ID. Tools keep their original labels
+as source aliases. Peers collecting from the same curated root use the
+same identity within their authorized area. Keep a copy of the marker when
+moving that workspace. Create a new marker for a distinct project.
+
+The **Workspaces** page lists observed aliases by peer and tool. Confirm an
+alias to let label-only records from that source use the curated workspace.
+Root forms such as `x:`, `X` and `x--` compare as the same alias key within
+that source. An alias observed for two different IDs is ambiguous and
+requires using the actual root.
+
+Use `animus workspace fingerprint PATH` to compare directory structure
+and file content. It returns an aggregate SHA-256 and file count and
+ignores Git and Animus metadata, virtual environments and tool caches. A matching
+fingerprint alone does not establish that two projects are the same.
+`animus workspace reconcile PATH` previews only local records from the
+current peer that can be traced to a registered root. Use `--apply` to
+update those local labels. It retains memory IDs and sync state and does not
+move historical records already assigned to a Hub workspace.
+
 ## Identity
 
 - **Entra ID (Microsoft)** — the default Hub accepts its configured Entra

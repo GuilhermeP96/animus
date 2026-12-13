@@ -10,8 +10,8 @@ from uuid import UUID
 
 import httpx
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -84,6 +84,65 @@ async def connector_settings(request: Request, session: AdminSession = Depends(r
         request, "connectors.html", {"session": session},
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+@router.get("/admin/workspaces", response_class=HTMLResponse)
+async def workspace_settings(request: Request, session: AdminSession = Depends(require_admin)):
+    engine = _require_owner(request, session)
+    with engine._lock:
+        conn = engine.conn
+        allowed = set(accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID))
+        workspaces = [dict(row) for row in conn.execute(
+            """SELECT w.id, w.name, i.external_id FROM workspaces w
+               LEFT JOIN workspace_identities i ON i.workspace_id = w.id ORDER BY w.name, w.id"""
+        ) if row["id"] in allowed]
+        aliases = [dict(row) for row in conn.execute(
+            """SELECT w.name, a.workspace_id, a.node_id, a.source_type, a.alias, a.approved
+               FROM workspace_aliases a JOIN workspaces w ON w.id = a.workspace_id
+               ORDER BY w.name, a.node_id, a.source_type, a.alias"""
+        ) if row["workspace_id"] in allowed]
+    return templates.TemplateResponse(
+        request, "workspaces.html", {"session": session, "workspaces": workspaces, "aliases": aliases},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.post("/admin/workspaces/aliases")
+async def review_workspace_alias(
+    request: Request, workspace_id: str = Form(max_length=128), node_id: str = Form(max_length=128),
+    source_type: str = Form(max_length=64), alias: str = Form(max_length=512),
+    approved: bool = Form(), session: AdminSession = Depends(require_admin),
+):
+    engine = _require_owner(request, session)
+    _verify_permission_origin(request)
+    with engine._lock, engine.conn:
+        conn = engine.conn
+        conn.execute("BEGIN IMMEDIATE")
+        if workspace_id not in accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID):
+            raise HTTPException(403, detail="Workspace indisponível.")
+        key = workspace_id, node_id, source_type, alias
+        observed = conn.execute(
+            """SELECT a.alias_key, w.area_id FROM workspace_aliases a
+               JOIN workspaces w ON w.id = a.workspace_id
+               WHERE a.workspace_id = ? AND a.node_id = ? AND a.source_type = ? AND a.alias = ?""", key
+        ).fetchone()
+        if observed is None:
+            raise HTTPException(404, detail="Alias ainda não observado para esta raiz.")
+        if approved and conn.execute(
+            """SELECT 1 FROM workspace_aliases a JOIN workspaces w ON w.id = a.workspace_id
+               WHERE a.node_id = ? AND a.source_type = ? AND a.alias_key = ?
+                 AND w.area_id = ? AND a.workspace_id != ? LIMIT 1""",
+            (node_id, source_type, observed[0], observed[1], workspace_id),
+        ).fetchone():
+            raise HTTPException(409, detail="O mesmo alias foi observado em raízes diferentes.")
+        conn.execute(
+            """UPDATE workspace_aliases SET approved = ?
+               WHERE workspace_id = ? AND node_id = ? AND source_type = ? AND alias = ?""",
+            (int(approved), *key),
+        )
+        log_audit(conn, session.user_id, "workspace.alias.review", workspace_id=workspace_id,
+                  detail=f"{node_id}: {source_type}: {int(approved)}")
+    return RedirectResponse("/admin/workspaces", status_code=303)
 
 
 class UserRegistration(BaseModel):

@@ -186,7 +186,7 @@ class CodexCollector:
         if summary:
             source = f'codex-memory://{session}/{hashlib.sha256(text.encode()).hexdigest()}'
         metadata = {'session_id': session, 'role': 'summary' if summary else role, 'source': 'codex',
-                    'status': 'candidato', 'sensibilidade': 'interno'}
+                    'status': 'candidato', 'sensibilidade': 'interno', 'cwd': cwd}
         if summary:
             metadata['artifact'] = 'generated_memory'
         return Memory(type=MemoryType.CODEX_CHAT, source_node=self.config.node_id, source_path=source,

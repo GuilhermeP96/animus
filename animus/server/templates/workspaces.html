@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% set active_page = "workspaces" %}
+{% block title %}Workspaces{% endblock %}
+{% block breadcrumb %}Workspaces{% endblock %}
+{% block content %}
+<h1 class="page-title">Workspaces</h1>
+<section class="card" aria-labelledby="aliases-title">
+    <div class="card-body">
+        <h2 id="aliases-title">Aliases das ferramentas</h2>
+        <p>Confirme um alias apenas quando a ferramenta o usa para a mesma raiz nesse peer.</p>
+        {% if aliases %}
+        <div style="overflow-x: auto">
+            <table class="animus-table">
+                <thead><tr>
+                    <th scope="col">Workspace</th><th scope="col">Alias</th>
+                    <th scope="col">Peer</th><th scope="col">Origem</th>
+                    <th scope="col">Status</th><th scope="col">Ação</th>
+                </tr></thead>
+                <tbody>
+                {% for row in aliases %}
+                <tr>
+                    <td>{{ row.name }}</td><td>{{ row.alias }}</td>
+                    <td>{{ row.node_id }}</td><td>{{ row.source_type }}</td>
+                    <td>{{ "Confirmado" if row.approved else "Observado" }}</td>
+                    <td>
+                        <form method="post" action="/admin/workspaces/aliases">
+                            <input type="hidden" name="workspace_id" value="{{ row.workspace_id }}">
+                            <input type="hidden" name="node_id" value="{{ row.node_id }}">
+                            <input type="hidden" name="source_type" value="{{ row.source_type }}">
+                            <input type="hidden" name="alias" value="{{ row.alias }}">
+                            <button class="btn btn-sm" name="approved" value="{{ 0 if row.approved else 1 }}">
+                                {{ "Desativar alias" if row.approved else "Confirmar alias" }}
+                            </button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p>Os aliases aparecem após a sincronização de um workspace curado.</p>
+        {% endif %}
+    </div>
+</section>
+<section class="card" aria-labelledby="inventory-title">
+    <div class="card-body">
+        <h2 id="inventory-title">Identidade dos workspaces</h2>
+        <p>Para registrar uma raiz no peer, use <code>animus workspace init CAMINHO --name NOME</code>.</p>
+        <div style="overflow-x: auto">
+            <table class="animus-table">
+                <thead><tr><th scope="col">Workspace</th><th scope="col">ID curado</th></tr></thead>
+                <tbody>
+                {% for workspace in workspaces %}
+                <tr><td>{{ workspace.name }}</td>
+                    <td>{{ workspace.external_id or "Sem metadados da raiz" }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</section>
+{% endblock %}

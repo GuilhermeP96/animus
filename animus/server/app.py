@@ -26,7 +26,7 @@ from ..config import AnimusConfig
 from ..indexer.engine import IndexEngine, StatsUnavailable
 from ..multitenant import (
     AREA_PRIVATE, DEFAULT_INSTANCE_ID, ROLE_EDITOR, AccessDenied, AccessScope,
-    adopt_legacy_memories, create_area, require_role, scope_for_node, workspace_for_name,
+    adopt_legacy_memories, create_area, require_role, scope_for_node,
 )
 from ..network.crypto import verify_auth_header
 from ..network.sync import SyncProtocol
@@ -457,25 +457,15 @@ def _request_scope(request: Request, engine: IndexEngine) -> AccessScope:
 
 def _ingest_peer_memories(engine, scope, node_id, memories, workspace_id=None):
     """Resolve the writable workspace before copying peer data into the Hub."""
+    from ..workspaces import workspace_target
+
     if node_id.startswith(CONNECTOR_SOURCE_PREFIX) or any(memory.source_node != node_id for memory in memories):
         raise AccessDenied("A peer may only upload its own memories")
     with engine._lock:
         if scope.legacy_node_id:
             scope = scope_for_node(engine.conn, node_id, scope.instance_id)
-        if scope.denied_workspace_ids:
-            if workspace_id in scope.denied_workspace_ids:
-                raise AccessDenied("This peer cannot write to that workspace")
-            if not workspace_id:
-                denied_names = {
-                    row[0] for row in engine.conn.execute(
-                        """SELECT w.name, w.id FROM workspaces w JOIN areas a ON a.id = w.area_id
-                           WHERE a.id = (SELECT id FROM areas WHERE kind = ? AND instance_id = ?
-                                         AND owner_user_id = ? ORDER BY created_at, id LIMIT 1)""",
-                        (AREA_PRIVATE, scope.instance_id, scope.user_id),
-                    ) if row[1] in scope.denied_workspace_ids
-                }
-                if any(((memory.workspace or "").strip() or "default") in denied_names for memory in memories):
-                    raise AccessDenied("This peer cannot write to that workspace")
+        if workspace_id in scope.denied_workspace_ids:
+            raise AccessDenied("This peer cannot write to that workspace")
         if workspace_id:
             workspace = engine.conn.execute(
                 "SELECT a.id, a.tenant_id FROM workspaces w JOIN areas a ON a.id = w.area_id"
@@ -503,13 +493,16 @@ def _ingest_peer_memories(engine, scope, node_id, memories, workspace_id=None):
                     kind=AREA_PRIVATE, owner_user_id=scope.user_id,
                 )
         by_workspace = {}
-        for memory in memories:
-            by_workspace.setdefault(memory.workspace or "", []).append(memory)
+        with engine.conn:
+            for memory in memories:
+                target, label = ((workspace_id, memory.workspace) if workspace_id else
+                                 workspace_target(engine.conn, area_id, scope.user_id, memory))
+                if target in scope.denied_workspace_ids:
+                    raise AccessDenied("This peer cannot write to that workspace")
+                memory.workspace = label
+                by_workspace.setdefault(target, []).append(memory)
         count = 0
-        for name, group in by_workspace.items():
-            target = workspace_id or workspace_for_name(
-                engine.conn, area_id=area_id, name=name, owner_user_id=scope.user_id,
-            )
+        for target, group in by_workspace.items():
             count += engine.index_batch(group, synced=True, scope={
                 "tenant_id": tenant_id, "instance_id": scope.instance_id,
                 "area_id": area_id, "workspace_id": target, "owner_user_id": scope.user_id,

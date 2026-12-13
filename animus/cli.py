@@ -32,6 +32,53 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+workspace_app = typer.Typer(help="Register and reconcile curated workspace roots.", no_args_is_help=True)
+app.add_typer(workspace_app, name="workspace")
+
+
+@workspace_app.command("init")
+def workspace_init(root: Path = typer.Argument(...), name: str = typer.Option(..., "--name")):
+    """Create or read the stable workspace identity at an explicit root."""
+    from .workspaces import init_workspace
+
+    try:
+        console.print_json(data=init_workspace(root, name))
+    except (OSError, ValueError) as exc:
+        console.print(f"Error: {exc}", markup=False)
+        raise typer.Exit(1) from exc
+
+
+@workspace_app.command("fingerprint")
+def workspace_fingerprint(root: Path = typer.Argument(...)):
+    """Compare directory structure and file content without revealing file names."""
+    from .workspaces import fingerprint
+
+    try:
+        console.print_json(data=fingerprint(root))
+    except (OSError, ValueError) as exc:
+        console.print(f"Error: {exc}", markup=False)
+        raise typer.Exit(1) from exc
+
+
+@workspace_app.command("reconcile")
+def workspace_reconcile(root: Path = typer.Argument(...), apply: bool = typer.Option(False, "--apply")):
+    """Preview or reconcile local memories with verified workspace-root evidence."""
+    import sqlite3
+    from contextlib import closing
+
+    from .workspaces import reconcile_local
+
+    config = AnimusConfig.load()
+    mode = "rw" if apply else "ro"
+    try:
+        with closing(sqlite3.connect(config.db_path.resolve().as_uri() + f"?mode={mode}", uri=True)) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+                result = reconcile_local(conn, root, config.node_id, apply=apply)
+        console.print_json(data=result)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        console.print(f"Error: {exc}", markup=False)
+        raise typer.Exit(1) from exc
 
 
 def _setup_logging(verbose: bool = False, log_file: Optional[Path] = None) -> None:

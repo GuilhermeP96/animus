@@ -299,8 +299,13 @@ class IndexEngine:
         Pass ``synced=True`` on the hub-side ingest path so received
         memories don't appear as ``Pending`` in the admin UI.
         """
+        from ..workspaces import curate_memory
+
         new_count = 0
+        workspace_cache = {}
         for mem in memories:
+            if not synced and not from_hub and scope is None:
+                curate_memory(mem, workspace_cache)
             if self.index_memory(mem, synced=synced, scope=scope, from_hub=from_hub):
                 new_count += 1
         return new_count

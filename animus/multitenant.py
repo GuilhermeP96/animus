@@ -136,6 +136,23 @@ CREATE TABLE IF NOT EXISTS workspaces (
     owner_user_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_identities (
+    area_id TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (area_id, external_id)
+);
+CREATE TABLE IF NOT EXISTS workspace_aliases (
+    workspace_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    alias_key TEXT NOT NULL,
+    approved INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (workspace_id, node_id, source_type, alias)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_alias_source
+    ON workspace_aliases(node_id, source_type, alias_key, approved);
 CREATE TABLE IF NOT EXISTS workspace_members (
     workspace_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -413,7 +430,7 @@ def create_area(conn: sqlite3.Connection, *, instance_id: str = DEFAULT_INSTANCE
 
 
 def create_workspace(conn: sqlite3.Connection, *, area_id: str, name: str,
-                     owner_user_id: str) -> str:
+                     owner_user_id: str, commit: bool = True) -> str:
     """Create a workspace inside an area. Any area holds N workspaces."""
     row = conn.execute("SELECT kind FROM areas WHERE id = ?", (area_id,)).fetchone()
     if row is None:
@@ -430,23 +447,27 @@ def create_workspace(conn: sqlite3.Connection, *, area_id: str, name: str,
         (workspace_id, owner_user_id, owner_user_id),
     )
     log_audit(conn, owner_user_id, "workspace.create", workspace_id, area_id, name)
-    conn.commit()
+    if commit:
+        conn.commit()
     return workspace_id
 
 
 def workspace_for_name(conn: sqlite3.Connection, *, area_id: str, name: str,
-                       owner_user_id: str) -> str:
+                       owner_user_id: str, commit: bool = True) -> str:
     """Get-or-create a workspace by name inside an area (migration path:
     legacy ``workspace`` strings become real workspaces)."""
     row = conn.execute(
-        "SELECT id FROM workspaces WHERE area_id = ? AND name = ?",
+        """SELECT w.id FROM workspaces w
+           WHERE w.area_id = ? AND w.name = ? AND NOT EXISTS (
+               SELECT 1 FROM workspace_identities i WHERE i.workspace_id = w.id
+           )""",
         (area_id, (name or "").strip() or "default"),
     ).fetchone()
     if row:
         return row[0]
     return create_workspace(conn, area_id=area_id,
                             name=(name or "").strip() or "default",
-                            owner_user_id=owner_user_id)
+                            owner_user_id=owner_user_id, commit=commit)
 
 
 def area_kind(conn: sqlite3.Connection, area_id: str) -> str | None:
