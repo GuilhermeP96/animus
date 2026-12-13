@@ -375,8 +375,29 @@ def test_peer_permission_preserves_inheritance_and_blocks_read_and_write(
         with pytest.raises(AccessDenied):
             _ingest_peer_memories(engine, scope, "enrolled-peer", [note], target)
     assert client.post(path, json={**peer, "email": "other@example.test"}).status_code == 403
-    assert client.post(path, json={**peer, "email": "owner@example.test", "note": "Restored"}).status_code == 200
+    assert client.post(path, json={**peer, "workspace_id": other, "email": "owner@example.test",
+                                  "note": "Existing note"}).status_code == 200
+    all_peer = {**peer, "workspace_id": "all-current-workspaces", "email": "owner@example.test"}
+    assert client.post(path, json=all_peer).status_code == 200
     assert set(scope_for_node(engine.conn, "enrolled-peer").allowed_workspace_ids) == {allowed, other}
+    listed = [row for row in client.get(path).json()["permissions"] if row["client_id"] == "enrolled-peer"]
+    assert {row["workspace_id"]: row["note"] for row in listed} == {allowed: "", other: "Existing note"}
+    assert all(row["active"] for row in listed)
+
+    oid = str(uuid4())
+    member = client.post("/admin/api/entra/users", json={"object_id": oid}).json()["user_id"]
+    with engine.conn:
+        engine.conn.execute("UPDATE users SET email = ? WHERE id = ?", ("member@example.test", member))
+    area = create_area(engine.conn, kind="user_shared", owner_user_id=DEFAULT_USER_ID)
+    shared = create_workspace(engine.conn, area_id=area, name="Shared", owner_user_id=DEFAULT_USER_ID)
+    add_member(engine.conn, workspace_id=shared, user_id=member)
+    bind_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id="member-peer", user_id=member)
+    assert client.post(path, json={**all_peer, "client_id": "member-peer",
+                                  "email": "member@example.test"}).status_code == 200
+    member_rules = [row for row in client.get(path).json()["permissions"] if row["client_id"] == "member-peer"]
+    assert [(row["workspace_id"], row["active"], row["inherited"]) for row in member_rules] == [
+        (shared, True, False),
+    ]
 
 
 def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned_hub, hub_config, engine):

@@ -79,9 +79,8 @@ function updateTarget(fillEmail) {
     const option = connectorSelect.selectedOptions[0];
     const peer = option?.dataset.kind === 'peer';
     const all = workspaceSelect.querySelector('option[value="all-current-workspaces"]');
-    all.disabled = peer;
-    all.hidden = peer;
-    if (peer && workspaceSelect.value === all.value) workspaceSelect.value = '';
+    all.textContent = peer ? 'Todos os workspaces disponíveis para este peer'
+        : 'Todos os workspaces da minha conta agora';
     if (fillEmail) permissionEmail.value = peer ? option.dataset.email : ownerEmail;
     savePermission.disabled = !option || option.disabled;
 }

@@ -363,15 +363,16 @@ def _verify_permission_origin(request: Request):
         raise HTTPException(403, detail="Origem inválida para alterar permissões.")
 
 
-def _set_peer_permission(conn, node_id, user_id, workspace_ids, allowed, note):
+def _set_peer_permission(conn, node_id, user_id, workspace_ids, allowed, note, *, keep_note=False):
     if user_for_node(conn, instance_id=DEFAULT_INSTANCE_ID, node_id=node_id) != user_id:
         raise HTTPException(403, detail="O peer precisa estar vinculado a esta conta.")
     conn.executemany(
         """INSERT INTO peer_workspace_permissions
            (instance_id, node_id, user_id, workspace_id, allowed, note) VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(instance_id, node_id, user_id, workspace_id)
-           DO UPDATE SET allowed = excluded.allowed, note = excluded.note""",
-        [(DEFAULT_INSTANCE_ID, node_id, user_id, workspace_id, int(allowed), note)
+           DO UPDATE SET allowed = excluded.allowed,
+                         note = CASE WHEN ? THEN peer_workspace_permissions.note ELSE excluded.note END""",
+        [(DEFAULT_INSTANCE_ID, node_id, user_id, workspace_id, int(allowed), note, keep_note)
          for workspace_id in workspace_ids],
     )
 
@@ -406,12 +407,14 @@ async def grant_connector_permission(request: Request, data: ConnectorPermission
         user_id = user[0]
         available = set(accessible_workspace_ids(conn, user_id, DEFAULT_INSTANCE_ID))
         owner_available = set(accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID))
-        full_scope = workspace_id == "all-current-workspaces" and owner_email and data.kind == "connector"
-        requested = available if full_scope else {workspace_id}
-        if not requested or not requested <= (available & owner_available):
+        eligible = available & owner_available
+        full_scope = workspace_id == "all-current-workspaces" and (owner_email or data.kind == "peer")
+        requested = eligible if full_scope else {workspace_id}
+        if not requested or not requested <= eligible:
             raise HTTPException(403, detail="A conta precisa ter acesso ao workspace no Animus.")
         if data.kind == "peer":
-            _set_peer_permission(conn, client_id, user_id, requested, True, data.note)
+            _set_peer_permission(conn, client_id, user_id, requested, True, data.note,
+                                 keep_note=full_scope and not data.note)
             log_audit(conn, session.user_id, "peer.workspace.allow", workspace_id=workspace_id,
                       detail=f"{user_id}: {client_id}")
             return {"saved": True}
