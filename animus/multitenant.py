@@ -183,6 +183,15 @@ CREATE TABLE IF NOT EXISTS node_users (
     user_id TEXT NOT NULL,
     PRIMARY KEY (instance_id, node_id)
 );
+CREATE TABLE IF NOT EXISTS peer_workspace_permissions (
+    instance_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (instance_id, node_id, user_id, workspace_id)
+);
 CREATE TABLE IF NOT EXISTS connector_workspaces (
     user_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
@@ -782,6 +791,7 @@ class AccessScope:
     # Set when the caller authenticated as a node without a user binding:
     # legacy peers see only the default instance's default-area content.
     legacy_node_id: str = ""
+    denied_workspace_ids: set[str] = field(default_factory=set)
 
     def sql_filter(self, alias: str = "m") -> tuple[str, list]:
         if self.allowed_workspace_ids is None:
@@ -817,4 +827,15 @@ def scope_for_node(conn: sqlite3.Connection, node_id: str,
         raise AccessDenied("Peer account is unavailable")
     scope = scope_for_user(conn, user_id, instance_id)
     scope.legacy_node_id = node_id
+    scope.denied_workspace_ids = {
+        row[0] for row in conn.execute(
+            """SELECT workspace_id FROM peer_workspace_permissions
+               WHERE instance_id = ? AND node_id = ? AND user_id = ? AND allowed = 0""",
+            (instance_id, node_id, user_id),
+        )
+    }
+    scope.allowed_workspace_ids = [
+        workspace_id for workspace_id in scope.allowed_workspace_ids
+        if workspace_id not in scope.denied_workspace_ids
+    ]
     return scope

@@ -445,7 +445,13 @@ def _request_scope(request: Request, engine: IndexEngine) -> AccessScope:
     unscoped scope for direct/local calls."""
     scope = getattr(request.state, "scope", None)
     if isinstance(scope, AccessScope):
-        return scope
+        if not scope.legacy_node_id:
+            return scope
+        with engine._lock:
+            try:
+                return scope_for_node(engine.conn, scope.legacy_node_id, scope.instance_id)
+            except AccessDenied:
+                raise HTTPException(403, detail="Peer account is unavailable") from None
     return AccessScope(allowed_workspace_ids=[])
 
 
@@ -454,6 +460,22 @@ def _ingest_peer_memories(engine, scope, node_id, memories, workspace_id=None):
     if node_id.startswith(CONNECTOR_SOURCE_PREFIX) or any(memory.source_node != node_id for memory in memories):
         raise AccessDenied("A peer may only upload its own memories")
     with engine._lock:
+        if scope.legacy_node_id:
+            scope = scope_for_node(engine.conn, node_id, scope.instance_id)
+        if scope.denied_workspace_ids:
+            if workspace_id in scope.denied_workspace_ids:
+                raise AccessDenied("This peer cannot write to that workspace")
+            if not workspace_id:
+                denied_names = {
+                    row[0] for row in engine.conn.execute(
+                        """SELECT w.name, w.id FROM workspaces w JOIN areas a ON a.id = w.area_id
+                           WHERE a.id = (SELECT id FROM areas WHERE kind = ? AND instance_id = ?
+                                         AND owner_user_id = ? ORDER BY created_at, id LIMIT 1)""",
+                        (AREA_PRIVATE, scope.instance_id, scope.user_id),
+                    ) if row[1] in scope.denied_workspace_ids
+                }
+                if any(((memory.workspace or "").strip() or "default") in denied_names for memory in memories):
+                    raise AccessDenied("This peer cannot write to that workspace")
         if workspace_id:
             workspace = engine.conn.execute(
                 "SELECT a.id, a.tenant_id FROM workspaces w JOIN areas a ON a.id = w.area_id"

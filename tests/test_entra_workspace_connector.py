@@ -315,7 +315,8 @@ def test_admin_manages_each_connector_permission_by_email(
     assert client.post(path, json=all_workspaces).status_code == 200
 
     def listed():
-        return {(row["client_id"], row["workspace_id"]): row for row in client.get(path).json()["permissions"]}
+        return {(row["client_id"], row["workspace_id"]): row
+                for row in client.get(path).json()["permissions"] if row["kind"] == "connector"}
 
     assert set(listed()) == {(muse, allowed), (muse, other), (dot, other)}
     assert listed()[muse, other]["active"]
@@ -346,6 +347,36 @@ def test_admin_manages_each_connector_permission_by_email(
     assert not listed()[muse, shared]["active"]
     assert _login(client, mint, oid=oid, preferred_username="member@example.test").status_code == 302
     assert client.get(path).status_code == 401
+
+
+def test_peer_permission_preserves_inheritance_and_blocks_read_and_write(
+    provisioned_hub, engine,
+):
+    from animus.server.app import _ingest_peer_memories
+
+    client, mint = provisioned_hub
+    assert _login(client, mint).status_code == 302
+    path = "/admin/api/connectors/permissions"
+    view = client.get(path).json()
+    workspaces = {row["name"]: row["id"] for row in view["workspaces"]}
+    allowed, other = workspaces["Allowed"], workspaces["Other"]
+    assert [item["id"] for item in view["peers"]] == ["enrolled-peer"]
+    assert all(row["inherited"] for row in view["permissions"] if row["kind"] == "peer")
+    bind_node(engine.conn, instance_id=DEFAULT_INSTANCE_ID, node_id="second-peer", user_id=DEFAULT_USER_ID)
+    peer = {"kind": "peer", "client_id": "enrolled-peer", "workspace_id": allowed}
+    assert client.request("DELETE", path, json={**peer, "user_id": DEFAULT_USER_ID}).status_code == 200
+    listed = client.get(path).json()["permissions"]
+    assert any(row["blocked"] and not row["active"] for row in listed if row["client_id"] == "enrolled-peer")
+    scope = scope_for_node(engine.conn, "enrolled-peer")
+    assert scope.allowed_workspace_ids == [other]
+    assert set(scope_for_node(engine.conn, "second-peer").allowed_workspace_ids) == {allowed, other}
+    note = Memory(type=MemoryType.USER_NOTE, source_node="enrolled-peer", workspace="Allowed", content="test")
+    for target in (None, allowed):
+        with pytest.raises(AccessDenied):
+            _ingest_peer_memories(engine, scope, "enrolled-peer", [note], target)
+    assert client.post(path, json={**peer, "email": "other@example.test"}).status_code == 403
+    assert client.post(path, json={**peer, "email": "owner@example.test", "note": "Restored"}).status_code == 200
+    assert set(scope_for_node(engine.conn, "enrolled-peer").allowed_workspace_ids) == {allowed, other}
 
 
 def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned_hub, hub_config, engine):

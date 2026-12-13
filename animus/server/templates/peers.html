@@ -535,4 +535,72 @@ updateInstallCommands();
         </div>
     </div>
 </div>
+{% if can_create_peer %}
+<details class="card">
+<summary class="card-body">Cadastro de usuários e atribuição de peers</summary>
+<form class="card" id="user-form">
+    <div class="card-body">
+        <label for="entra-user">ID de objeto do usuário no Entra</label>
+        <input id="entra-user" required autocomplete="off" maxlength="36">
+        <button class="btn" type="submit">Adicionar usuário</button>
+        <p id="user-status" role="status"></p>
+    </div>
+</form>
+<form class="card" id="peer-account-form">
+    <div class="card-body">
+        <label for="peer-user">ID da conta no Animus</label>
+        <input id="peer-user" required autocomplete="off" maxlength="128">
+        <label for="assigned-node">Identificador do peer (Node ID)</label>
+        <input id="assigned-node" required autocomplete="off" maxlength="128">
+        <button class="btn" type="submit">Atribuir peer</button>
+        <p id="peer-account-status" role="status"></p>
+    </div>
+</form>
+</details>
+<script>
+(() => {
+const userForm = document.getElementById('user-form');
+const userStatus = document.getElementById('user-status');
+const peerUser = document.getElementById('peer-user');
+async function callApi(url, method = 'GET', data) {
+    const response = await fetch(url, {
+        method,
+        headers: {'Content-Type': 'application/json'},
+        body: data === undefined ? undefined : JSON.stringify(data)
+    });
+    const result = await response.json();
+    if (!response.ok) {
+        throw new Error(typeof result.detail === 'string' ? result.detail : 'Confira os dados informados.');
+    }
+    return result;
+}
+
+userForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = document.getElementById('entra-user');
+    try {
+        const account = await callApi('/admin/api/entra/users', 'POST', {object_id: input.value.trim()});
+        input.value = '';
+        peerUser.value = account.user_id;
+        userStatus.textContent = 'Usuário cadastrado.';
+    } catch (error) {
+        userStatus.textContent = error.message;
+    }
+});
+
+document.getElementById('peer-account-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const status = document.getElementById('peer-account-status');
+    try {
+        await callApi('/admin/api/entra/peers', 'POST', {
+            user_id: peerUser.value.trim(), node_id: document.getElementById('assigned-node').value.trim()
+        });
+        status.textContent = 'Peer atribuído. O usuário já pode entrar com Datano no dispositivo.';
+    } catch (error) {
+        status.textContent = error.message;
+    }
+});
+})();
+</script>
+{% endif %}
 {% endblock %}

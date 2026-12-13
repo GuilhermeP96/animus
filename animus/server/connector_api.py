@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -23,7 +24,7 @@ from ..multitenant import (
 )
 from .admin_auth import AdminSession, require_admin
 from .admin_routes import templates
-from .app import get_config, get_engine, get_instance_id
+from .app import _peers_with_status, get_config, get_engine, get_instance_id
 from .oidc import EntraOIDC, OIDCError, entra_subject
 from .peer_keys import provisioned_peer_ids
 
@@ -201,7 +202,7 @@ async def select_workspace(request: Request, selection: WorkspaceSelection,
 
 def _configured_connectors(request: Request) -> dict[str, str]:
     configured = {}
-    for label, dot in (("Muse / Eddie", False), ("Dot", True)):
+    for label, dot in (("Muse", False), ("Dot", True)):
         try:
             client_id = _connector_settings(request, dot=dot)[2]
         except HTTPException:
@@ -239,6 +240,7 @@ async def list_connector_permissions(request: Request, response: Response,
             notes_by_workspace = json.loads(notes)
             for selected_id in sorted(_selected_ids(workspace_id, workspace_ids)):
                 permissions.append({
+                    "kind": "connector",
                     "user_id": user_id, "client_id": client_id, "workspace_id": selected_id,
                     "email": email or "", "name": name or "",
                     "connector": connectors.get(client_id, "Conector desativado"),
@@ -247,16 +249,52 @@ async def list_connector_permissions(request: Request, response: Response,
                     "active": (client_id in connectors and disabled is None
                                and provider == AUTH_ENTRA_OIDC and selected_id in access[user_id]),
                 })
+        peers, peer_permissions = _peer_permissions(conn, names, access)
     return {
         "email": session.user,
         "connectors": [{"id": key, "name": name} for key, name in connectors.items()],
+        "peers": peers,
         "workspaces": [{"id": key, "name": name} for key, name in names.items() if key in eligible],
-        "permissions": permissions,
+        "permissions": permissions + peer_permissions,
     }
 
 
+def _peer_permissions(conn, workspace_names: dict, access: dict) -> tuple[list, list]:
+    labels = {item["node_id"]: item["display_name"] for item in _peers_with_status()}
+    rules = {
+        (node, user, workspace): (allowed, note)
+        for node, user, workspace, allowed, note in conn.execute(
+            """SELECT node_id, user_id, workspace_id, allowed, note
+               FROM peer_workspace_permissions WHERE instance_id = ?""", (DEFAULT_INSTANCE_ID,)
+        )
+    }
+    peers, permissions = [], []
+    for node, user, email, name, disabled in conn.execute(
+        """SELECT n.node_id, n.user_id, u.email, u.display_name, u.disabled_at
+           FROM node_users n JOIN users u ON u.id = n.user_id
+           WHERE n.instance_id = ? ORDER BY n.node_id""", (DEFAULT_INSTANCE_ID,)
+    ):
+        label = labels.get(node, node)
+        if label != node:
+            label = f"{label} · {node}"
+        peers.append({"id": node, "name": label, "email": email or "", "active": disabled is None})
+        if user not in access:
+            access[user] = set(accessible_workspace_ids(conn, user, DEFAULT_INSTANCE_ID))
+        for workspace in sorted(access[user], key=lambda key: (workspace_names.get(key, ""), key)):
+            allowed, note = rules.get((node, user, workspace), (True, ""))
+            permissions.append({
+                "kind": "peer", "user_id": user, "client_id": node, "workspace_id": workspace,
+                "email": email or "", "name": name or "", "connector": label,
+                "workspace": workspace_names[workspace], "note": note,
+                "active": bool(allowed) and disabled is None,
+                "blocked": not allowed, "inherited": (node, user, workspace) not in rules,
+            })
+    return peers, permissions
+
+
 class ConnectorPermissionTarget(BaseModel):
-    client_id: UUID
+    kind: Literal["connector", "peer"] = "connector"
+    client_id: str = Field(min_length=1, max_length=128)
     workspace_id: str = Field(min_length=1, max_length=128)
 
 
@@ -325,31 +363,58 @@ def _verify_permission_origin(request: Request):
         raise HTTPException(403, detail="Origem inválida para alterar permissões.")
 
 
+def _set_peer_permission(conn, node_id, user_id, workspace_ids, allowed, note):
+    if user_for_node(conn, instance_id=DEFAULT_INSTANCE_ID, node_id=node_id) != user_id:
+        raise HTTPException(403, detail="O peer precisa estar vinculado a esta conta.")
+    conn.executemany(
+        """INSERT INTO peer_workspace_permissions
+           (instance_id, node_id, user_id, workspace_id, allowed, note) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(instance_id, node_id, user_id, workspace_id)
+           DO UPDATE SET allowed = excluded.allowed, note = excluded.note""",
+        [(DEFAULT_INSTANCE_ID, node_id, user_id, workspace_id, int(allowed), note)
+         for workspace_id in workspace_ids],
+    )
+
+
 @router.post("/admin/api/connectors/permissions")
 async def grant_connector_permission(request: Request, data: ConnectorPermissionGrant,
                                      session: AdminSession = Depends(require_admin)):
     engine = _require_owner(request, session)
     _verify_permission_origin(request)
-    client_id = str(data.client_id)
-    if client_id not in _configured_connectors(request):
+    client_id = data.client_id
+    if data.kind == "connector" and client_id not in _configured_connectors(request):
         raise HTTPException(404, detail="Este conector não está habilitado.")
     email = data.email.casefold()
     owner_email = email == session.user.casefold()
-    subject = None if owner_email else await run_in_threadpool(_directory_subject, email)
+    subject = (None if owner_email or data.kind == "peer"
+               else await run_in_threadpool(_directory_subject, email))
     workspace_id = data.workspace_id
     with engine._lock, engine.conn:
         conn = engine.conn
         conn.execute("BEGIN IMMEDIATE")
-        user = (session.user_id,) if owner_email else _active_user(conn, subject)
+        if data.kind == "peer":
+            user = conn.execute(
+                """SELECT u.id FROM node_users n JOIN users u ON u.id = n.user_id
+                   WHERE n.instance_id = ? AND n.node_id = ? AND u.disabled_at IS NULL
+                   AND lower(u.email) = ?""",
+                (DEFAULT_INSTANCE_ID, client_id, email),
+            ).fetchone()
+        else:
+            user = (session.user_id,) if owner_email else _active_user(conn, subject)
         if not user:
             raise HTTPException(403, detail="A conta precisa ter acesso ao workspace no Animus.")
         user_id = user[0]
         available = set(accessible_workspace_ids(conn, user_id, DEFAULT_INSTANCE_ID))
         owner_available = set(accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID))
-        full_scope = workspace_id == "all-current-workspaces" and owner_email
+        full_scope = workspace_id == "all-current-workspaces" and owner_email and data.kind == "connector"
         requested = available if full_scope else {workspace_id}
         if not requested or not requested <= (available & owner_available):
             raise HTTPException(403, detail="A conta precisa ter acesso ao workspace no Animus.")
+        if data.kind == "peer":
+            _set_peer_permission(conn, client_id, user_id, requested, True, data.note)
+            log_audit(conn, session.user_id, "peer.workspace.allow", workspace_id=workspace_id,
+                      detail=f"{user_id}: {client_id}")
+            return {"saved": True}
         if not owner_email:
             conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, user_id))
         selected, notes = _read_permission(conn, user_id, client_id)
@@ -369,10 +434,17 @@ async def revoke_connector_permission(request: Request, data: ConnectorPermissio
                                       session: AdminSession = Depends(require_admin)):
     engine = _require_owner(request, session)
     _verify_permission_origin(request)
-    user_id, client_id, workspace_id = data.user_id, str(data.client_id), data.workspace_id
+    user_id, client_id, workspace_id = data.user_id, data.client_id, data.workspace_id
     with engine._lock, engine.conn:
         conn = engine.conn
         conn.execute("BEGIN IMMEDIATE")
+        if data.kind == "peer":
+            if workspace_id not in accessible_workspace_ids(conn, user_id, DEFAULT_INSTANCE_ID):
+                raise HTTPException(404, detail="A conta do peer não tem acesso a este workspace.")
+            _set_peer_permission(conn, client_id, user_id, {workspace_id}, False, "")
+            log_audit(conn, session.user_id, "peer.workspace.revoke", workspace_id=workspace_id,
+                      detail=f"{user_id}: {client_id}")
+            return {"revoked": True}
         selected, notes = _read_permission(conn, user_id, client_id)
         if workspace_id not in selected:
             raise HTTPException(404, detail="Esta permissão já foi revogada.")

@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% set active_page = "connectors" %}
-{% block title %}Conectores{% endblock %}
-{% block breadcrumb %}Conectores{% endblock %}
+{% block title %}Permissões de workspace{% endblock %}
+{% block breadcrumb %}Permissões de workspace{% endblock %}
 {% block content %}
-<h1 class="page-title">Permissões dos conectores</h1>
+<h1 class="page-title">Permissões de workspace</h1>
 <form class="card" id="workspace-form">
     <div class="card-body">
         <div class="form-group">
-            <label class="form-label" for="connector-select">Conector</label>
+            <label class="form-label" for="connector-select">Peer ou conector</label>
             <select class="form-select" id="connector-select" required></select>
         </div>
         <div class="form-group">
@@ -33,13 +33,13 @@
         <h2 id="permissions-heading">Permissões cadastradas</h2>
         <label for="permission-filter">Filtrar permissões</label>
         <input class="form-input" type="search" id="permission-filter"
-               placeholder="Conector, workspace ou e-mail">
+               placeholder="Peer, conector, workspace ou e-mail">
         <p id="permission-count" role="status"></p>
         <div style="overflow-x: auto">
             <table class="animus-table">
                 <thead>
                     <tr>
-                        <th scope="col">Conector</th>
+                        <th scope="col">Peer ou conector</th>
                         <th scope="col">Conta</th>
                         <th scope="col">Workspace</th>
                         <th scope="col">Nota</th>
@@ -50,32 +50,12 @@
                 <tbody id="permissions-body"></tbody>
             </table>
         </div>
+        <button class="btn btn-sm" type="button" id="permissions-more" hidden>Mostrar mais</button>
     </div>
 </section>
-<details class="card">
-<summary class="card-body">Cadastro de usuários e atribuição de peers</summary>
-<form class="card" id="user-form">
-    <div class="card-body">
-        <label for="entra-user">ID de objeto do usuário no Entra</label>
-        <input id="entra-user" required autocomplete="off" maxlength="36">
-        <button class="btn" type="submit">Adicionar usuário</button>
-        <p id="user-status" role="status"></p>
-    </div>
-</form>
-<form class="card" id="peer-account-form">
-    <div class="card-body">
-        <label for="peer-user">ID da conta no Animus</label>
-        <input id="peer-user" required autocomplete="off" maxlength="128">
-        <label for="assigned-node">Identificador do peer (Node ID)</label>
-        <input id="assigned-node" required autocomplete="off" maxlength="128">
-        <button class="btn" type="submit">Atribuir peer</button>
-        <p id="peer-account-status" role="status"></p>
-    </div>
-</form>
-</details>
+
 <script>
 const workspaceForm = document.getElementById('workspace-form');
-const userForm = document.getElementById('user-form');
 const workspaceSelect = document.getElementById('workspace-select');
 const connectorSelect = document.getElementById('connector-select');
 const permissionEmail = document.getElementById('permission-email');
@@ -83,11 +63,28 @@ const permissionNote = document.getElementById('permission-note');
 const permissionFilter = document.getElementById('permission-filter');
 const permissionsBody = document.getElementById('permissions-body');
 const workspaceStatus = document.getElementById('workspace-status');
-const userStatus = document.getElementById('user-status');
-const peerUser = document.getElementById('peer-user');
 const workspaceUrl = '/admin/api/connectors/permissions';
 const savePermission = workspaceForm.querySelector('button');
+const morePermissions = document.getElementById('permissions-more');
+const pageSize = 50;
 let permissions = [];
+let visibleLimit = pageSize;
+let ownerEmail = '';
+
+function targetKey(kind, id) {
+    return `${kind}:${id}`;
+}
+
+function updateTarget(fillEmail) {
+    const option = connectorSelect.selectedOptions[0];
+    const peer = option?.dataset.kind === 'peer';
+    const all = workspaceSelect.querySelector('option[value="all-current-workspaces"]');
+    all.disabled = peer;
+    all.hidden = peer;
+    if (peer && workspaceSelect.value === all.value) workspaceSelect.value = '';
+    if (fillEmail) permissionEmail.value = peer ? option.dataset.email : ownerEmail;
+    savePermission.disabled = !option || option.disabled;
+}
 
 async function callApi(url, method = 'GET', data) {
     const response = await fetch(url, {
@@ -109,14 +106,17 @@ function renderPermissions() {
             .some(value => value.toLocaleLowerCase().includes(query))
     ));
     permissionsBody.replaceChildren();
+    const shown = visible.slice(0, visibleLimit);
     document.getElementById('permission-count').textContent = visible.length
-        ? `${visible.length} de ${permissions.length} permissões`
+        ? `${shown.length} exibidas · ${visible.length} encontradas · ${permissions.length} no total`
         : 'Nenhuma permissão encontrada.';
-    for (const item of visible) {
+    morePermissions.hidden = shown.length === visible.length;
+    for (const item of shown) {
         const row = permissionsBody.insertRow();
         for (const value of [
             item.connector, item.email || item.name || 'Conta indisponível', item.workspace,
-            item.note || '—', item.active ? 'Ativa' : 'Sem acesso efetivo'
+            item.note || '—', item.blocked ? 'Revogada' : item.active
+                ? (item.inherited ? 'Herdada da conta' : 'Ativa') : 'Sem acesso efetivo'
         ]) {
             row.insertCell().textContent = value;
         }
@@ -124,11 +124,12 @@ function renderPermissions() {
         const edit = document.createElement('button');
         edit.type = 'button';
         edit.className = 'btn btn-sm';
-        edit.textContent = 'Editar nota';
-        edit.hidden = !item.active || !item.email
+        edit.textContent = item.blocked ? 'Restaurar' : 'Editar nota';
+        edit.hidden = (!item.active && !item.blocked) || !item.email
             || !Array.from(workspaceSelect.options).some(option => option.value === item.workspace_id);
         edit.addEventListener('click', () => {
-            connectorSelect.value = item.client_id;
+            connectorSelect.value = targetKey(item.kind, item.client_id);
+            updateTarget(false);
             workspaceSelect.value = item.workspace_id;
             permissionEmail.value = item.email;
             permissionNote.value = item.note;
@@ -138,13 +139,15 @@ function renderPermissions() {
         revoke.type = 'button';
         revoke.className = 'btn btn-sm';
         revoke.textContent = 'Revogar';
+        revoke.hidden = item.kind === 'peer' && !item.active;
         revoke.setAttribute('aria-label', `Revogar ${item.connector} em ${item.workspace} para ${item.email || item.name}`);
         revoke.addEventListener('click', async () => {
             if (!window.confirm(`Revogar o acesso de ${item.connector} ao workspace ${item.workspace} para esta conta?`)) return;
             revoke.disabled = true;
             try {
                 await callApi(workspaceUrl, 'DELETE', {
-                    user_id: item.user_id, client_id: item.client_id, workspace_id: item.workspace_id
+                    kind: item.kind, user_id: item.user_id, client_id: item.client_id,
+                    workspace_id: item.workspace_id
                 });
                 await refreshPermissions();
                 workspaceStatus.textContent = 'Permissão revogada.';
@@ -161,7 +164,25 @@ async function refreshPermissions() {
     const result = await callApi(workspaceUrl);
     const selectedConnector = connectorSelect.value;
     const selectedWorkspace = workspaceSelect.value;
-    connectorSelect.replaceChildren(...result.connectors.map(item => new Option(item.name, item.id)));
+    ownerEmail = result.email;
+    connectorSelect.replaceChildren();
+    for (const [kind, label, items] of [
+        ['connector', 'Conectores', result.connectors],
+        ['peer', 'Peers', result.peers]
+    ]) {
+        if (!items.length) continue;
+        const group = document.createElement('optgroup');
+        group.label = label;
+        for (const item of items) {
+            const option = new Option(item.name, targetKey(kind, item.id));
+            option.dataset.kind = kind;
+            option.dataset.id = item.id;
+            option.dataset.email = item.email || '';
+            option.disabled = item.active === false;
+            group.append(option);
+        }
+        connectorSelect.append(group);
+    }
     workspaceSelect.replaceChildren(
         new Option('Selecione um workspace', ''),
         new Option('Todos os workspaces da minha conta agora', 'all-current-workspaces')
@@ -169,16 +190,25 @@ async function refreshPermissions() {
     for (const workspace of result.workspaces) {
         workspaceSelect.add(new Option(workspace.name, workspace.id));
     }
-    if (selectedConnector) connectorSelect.value = selectedConnector;
+    if (Array.from(connectorSelect.options).some(option => option.value === selectedConnector)) {
+        connectorSelect.value = selectedConnector;
+    }
     workspaceSelect.value = selectedWorkspace;
-    if (!permissionEmail.value) permissionEmail.value = result.email;
-    savePermission.disabled = result.connectors.length === 0;
+    updateTarget(!permissionEmail.value);
     permissions = result.permissions;
     renderPermissions();
-    if (!result.connectors.length) workspaceStatus.textContent = 'Nenhum conector está configurado.';
+    if (!connectorSelect.options.length) workspaceStatus.textContent = 'Nenhum peer ou conector está configurado.';
 }
 
-permissionFilter.addEventListener('input', renderPermissions);
+connectorSelect.addEventListener('change', () => updateTarget(true));
+permissionFilter.addEventListener('input', () => {
+    visibleLimit = pageSize;
+    renderPermissions();
+});
+morePermissions.addEventListener('click', () => {
+    visibleLimit += pageSize;
+    renderPermissions();
+});
 refreshPermissions().catch(error => {
     workspaceStatus.textContent = error.message;
 });
@@ -187,8 +217,10 @@ workspaceForm.addEventListener('submit', async event => {
     event.preventDefault();
     savePermission.disabled = true;
     try {
+        const target = connectorSelect.selectedOptions[0];
         await callApi(workspaceUrl, 'POST', {
-            client_id: connectorSelect.value,
+            kind: target.dataset.kind,
+            client_id: target.dataset.id,
             workspace_id: workspaceSelect.value,
             email: permissionEmail.value,
             note: permissionNote.value
@@ -202,30 +234,5 @@ workspaceForm.addEventListener('submit', async event => {
     }
 });
 
-userForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const input = document.getElementById('entra-user');
-    try {
-        const account = await callApi('/admin/api/entra/users', 'POST', {object_id: input.value.trim()});
-        input.value = '';
-        peerUser.value = account.user_id;
-        userStatus.textContent = 'Usuário cadastrado.';
-    } catch (error) {
-        userStatus.textContent = error.message;
-    }
-});
-
-document.getElementById('peer-account-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const status = document.getElementById('peer-account-status');
-    try {
-        await callApi('/admin/api/entra/peers', 'POST', {
-            user_id: peerUser.value.trim(), node_id: document.getElementById('assigned-node').value.trim()
-        });
-        status.textContent = 'Peer atribuído. O usuário já pode entrar com Datano no dispositivo.';
-    } catch (error) {
-        status.textContent = error.message;
-    }
-});
 </script>
 {% endblock %}

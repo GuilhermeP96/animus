@@ -43,6 +43,13 @@ WebSocket `PULL`/`QUERY`) always pass the scope resolved by
 empty list reads nothing; `None` means "legacy local database, no
 scoping" and is only used on peers.
 
+**Permissões de workspace** lists both bound peers and connectors. A peer
+inherits its account's workspace access until the owner revokes a workspace
+for that node. The restriction applies to reads and writes, belongs to the
+node and account binding, and can be restored within the account's current
+access. A push containing a restricted workspace is rejected as a whole so
+older peers keep every unacknowledged memory in their local queue.
+
 ### Proposed work environments
 
 A work environment is a named root for peers under a selected account.
