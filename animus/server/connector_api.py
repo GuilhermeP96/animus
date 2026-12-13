@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from functools import lru_cache
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -182,16 +183,205 @@ async def select_workspace(request: Request, selection: WorkspaceSelection,
             if not active or not available or (workspace_id is not None and workspace_id not in available):
                 raise HTTPException(status_code=403, detail="This account cannot access that workspace")
             selected = json.dumps(available) if selection.all_workspaces else None
+            _, notes = _read_permission(engine.conn, user_id, client_id)
+            selected_ids = available if selection.all_workspaces else [workspace_id]
+            selected_notes = {key: notes[key] for key in selected_ids if key in notes}
             engine.conn.execute(
-                "INSERT INTO connector_workspaces (user_id, client_id, workspace_id, workspace_ids)"
-                " VALUES (?, ?, ?, ?) ON CONFLICT(user_id, client_id) DO UPDATE SET"
-                " workspace_id = excluded.workspace_id, workspace_ids = excluded.workspace_ids",
-                (user_id, client_id, workspace_id or "", selected),
+                "INSERT INTO connector_workspaces (user_id, client_id, workspace_id, workspace_ids, workspace_notes)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, client_id) DO UPDATE SET"
+                " workspace_id = excluded.workspace_id, workspace_ids = excluded.workspace_ids,"
+                " workspace_notes = excluded.workspace_notes",
+                (user_id, client_id, workspace_id or "", selected, json.dumps(selected_notes)),
             )
             log_audit(engine.conn, session.user_id, "connector.workspace.select",
                       workspace_id=workspace_id or "",
                       detail=f"{user_id}: {len(available) if selection.all_workspaces else 1} workspaces")
     return {"selected_workspace_id": workspace_id, "all_workspaces": selection.all_workspaces}
+
+
+def _configured_connectors(request: Request) -> dict[str, str]:
+    configured = {}
+    for label, dot in (("Muse / Eddie", False), ("Dot", True)):
+        try:
+            client_id = _connector_settings(request, dot=dot)[2]
+        except HTTPException:
+            continue
+        configured[client_id] = label
+    return configured
+
+
+def _selected_ids(workspace_id: str, workspace_ids: str | None) -> set[str]:
+    return set(json.loads(workspace_ids)) if workspace_ids is not None else {workspace_id}
+
+
+@router.get("/admin/api/connectors/permissions")
+async def list_connector_permissions(request: Request, response: Response,
+                                     session: AdminSession = Depends(require_admin)):
+    engine = _require_owner(request, session)
+    connectors = _configured_connectors(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    with engine._lock:
+        conn = engine.conn
+        names = dict(conn.execute("SELECT id, name FROM workspaces ORDER BY name, id"))
+        eligible = set(accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID))
+        rows = conn.execute(
+            """SELECT g.user_id, g.client_id, g.workspace_id, g.workspace_ids, g.workspace_notes,
+                      u.email, u.display_name, u.disabled_at, u.auth_provider
+               FROM connector_workspaces g LEFT JOIN users u ON u.id = g.user_id
+               ORDER BY u.email, g.client_id, g.user_id"""
+        ).fetchall()
+        access = {}
+        permissions = []
+        for row in rows:
+            user_id, client_id, workspace_id, workspace_ids, notes, email, name, disabled, provider = row
+            if user_id not in access:
+                access[user_id] = set(accessible_workspace_ids(conn, user_id, DEFAULT_INSTANCE_ID))
+            notes_by_workspace = json.loads(notes)
+            for selected_id in sorted(_selected_ids(workspace_id, workspace_ids)):
+                permissions.append({
+                    "user_id": user_id, "client_id": client_id, "workspace_id": selected_id,
+                    "email": email or "", "name": name or "",
+                    "connector": connectors.get(client_id, "Conector desativado"),
+                    "workspace": names.get(selected_id, "Workspace indisponível"),
+                    "note": notes_by_workspace.get(selected_id, ""),
+                    "active": (client_id in connectors and disabled is None
+                               and provider == AUTH_ENTRA_OIDC and selected_id in access[user_id]),
+                })
+    return {
+        "email": session.user,
+        "connectors": [{"id": key, "name": name} for key, name in connectors.items()],
+        "workspaces": [{"id": key, "name": name} for key, name in names.items() if key in eligible],
+        "permissions": permissions,
+    }
+
+
+class ConnectorPermissionTarget(BaseModel):
+    client_id: UUID
+    workspace_id: str = Field(min_length=1, max_length=128)
+
+
+class ConnectorPermissionGrant(ConnectorPermissionTarget):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+$")
+    note: str = Field(default="", max_length=500)
+
+
+class ConnectorPermissionRevoke(ConnectorPermissionTarget):
+    user_id: str = Field(min_length=1, max_length=128)
+
+
+def _directory_subject(email: str) -> str:
+    config = get_config()
+    try:
+        users = EntraOIDC.from_config(config).graph_users_by_email(email)
+    except (httpx.HTTPError, jwt.PyJWTError, OIDCError, OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, detail="O diretório Datano não conseguiu confirmar este e-mail.") from None
+    matches = [
+        user for user in users if email in {
+            str(user.get("mail") or "").casefold(),
+            str(user.get("userPrincipalName") or "").casefold(),
+        }
+    ]
+    if len(matches) != 1 or matches[0].get("accountEnabled") is not True:
+        raise HTTPException(404, detail="O e-mail precisa identificar uma única conta ativa no tenant Datano.")
+    try:
+        return entra_subject(config.entra_tenant_id, matches[0]["id"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise HTTPException(503, detail="O Entra retornou uma identidade inválida.") from None
+
+
+def _write_permission(conn, user_id: str, client_id: str, selected: set[str], notes: dict):
+    if not selected:
+        conn.execute(
+            "DELETE FROM connector_workspaces WHERE user_id = ? AND client_id = ?",
+            (user_id, client_id),
+        )
+        return
+    workspace_id = next(iter(selected)) if len(selected) == 1 else ""
+    workspace_ids = None if workspace_id else json.dumps(sorted(selected))
+    conn.execute(
+        """INSERT INTO connector_workspaces
+           (user_id, client_id, workspace_id, workspace_ids, workspace_notes) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, client_id) DO UPDATE SET workspace_id = excluded.workspace_id,
+           workspace_ids = excluded.workspace_ids, workspace_notes = excluded.workspace_notes""",
+        (user_id, client_id, workspace_id, workspace_ids, json.dumps(notes)),
+    )
+
+
+def _read_permission(conn, user_id: str, client_id: str) -> tuple[set[str], dict]:
+    row = conn.execute(
+        """SELECT workspace_id, workspace_ids, workspace_notes FROM connector_workspaces
+           WHERE user_id = ? AND client_id = ?""",
+        (user_id, client_id),
+    ).fetchone()
+    return (_selected_ids(row[0], row[1]), json.loads(row[2])) if row else (set(), {})
+
+
+def _verify_permission_origin(request: Request):
+    origin = request.headers.get("origin")
+    redirect = urlsplit(get_config().entra_redirect_uri)
+    if origin is not None and origin != f"{redirect.scheme}://{redirect.netloc}":
+        raise HTTPException(403, detail="Origem inválida para alterar permissões.")
+
+
+@router.post("/admin/api/connectors/permissions")
+async def grant_connector_permission(request: Request, data: ConnectorPermissionGrant,
+                                     session: AdminSession = Depends(require_admin)):
+    engine = _require_owner(request, session)
+    _verify_permission_origin(request)
+    client_id = str(data.client_id)
+    if client_id not in _configured_connectors(request):
+        raise HTTPException(404, detail="Este conector não está habilitado.")
+    email = data.email.casefold()
+    owner_email = email == session.user.casefold()
+    subject = None if owner_email else await run_in_threadpool(_directory_subject, email)
+    workspace_id = data.workspace_id
+    with engine._lock, engine.conn:
+        conn = engine.conn
+        conn.execute("BEGIN IMMEDIATE")
+        user = (session.user_id,) if owner_email else _active_user(conn, subject)
+        if not user:
+            raise HTTPException(403, detail="A conta precisa ter acesso ao workspace no Animus.")
+        user_id = user[0]
+        available = set(accessible_workspace_ids(conn, user_id, DEFAULT_INSTANCE_ID))
+        owner_available = set(accessible_workspace_ids(conn, session.user_id, DEFAULT_INSTANCE_ID))
+        full_scope = workspace_id == "all-current-workspaces" and owner_email
+        requested = available if full_scope else {workspace_id}
+        if not requested or not requested <= (available & owner_available):
+            raise HTTPException(403, detail="A conta precisa ter acesso ao workspace no Animus.")
+        if not owner_email:
+            conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, user_id))
+        selected, notes = _read_permission(conn, user_id, client_id)
+        if full_scope and not data.note:
+            for key in requested:
+                notes.setdefault(key, "")
+        else:
+            notes.update(dict.fromkeys(requested, data.note))
+        _write_permission(conn, user_id, client_id, selected | requested, notes)
+        log_audit(conn, session.user_id, "connector.workspace.select", workspace_id=workspace_id,
+                  detail=f"{user_id}: {client_id}")
+    return {"saved": True}
+
+
+@router.delete("/admin/api/connectors/permissions")
+async def revoke_connector_permission(request: Request, data: ConnectorPermissionRevoke,
+                                      session: AdminSession = Depends(require_admin)):
+    engine = _require_owner(request, session)
+    _verify_permission_origin(request)
+    user_id, client_id, workspace_id = data.user_id, str(data.client_id), data.workspace_id
+    with engine._lock, engine.conn:
+        conn = engine.conn
+        conn.execute("BEGIN IMMEDIATE")
+        selected, notes = _read_permission(conn, user_id, client_id)
+        if workspace_id not in selected:
+            raise HTTPException(404, detail="Esta permissão já foi revogada.")
+        selected.remove(workspace_id)
+        notes.pop(workspace_id, None)
+        _write_permission(conn, user_id, client_id, selected, notes)
+        log_audit(conn, session.user_id, "connector.workspace.revoke", workspace_id=workspace_id,
+                  detail=f"{user_id}: {client_id}")
+    return {"revoked": True}
 
 
 class ConnectorSearch(BaseModel):
@@ -224,7 +414,7 @@ def _allowed_workspaces(conn, subject: str, client_id: str) -> list[str]:
             (user[0], client_id),
         ).fetchone()
         if grant:
-            selected = {grant[0]} if grant[1] is None else set(json.loads(grant[1]))
+            selected = _selected_ids(grant[0], grant[1])
             available = set(accessible_workspace_ids(conn, user[0], DEFAULT_INSTANCE_ID))
             if allowed := sorted(selected & available):
                 return allowed

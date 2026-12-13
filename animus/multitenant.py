@@ -188,6 +188,7 @@ CREATE TABLE IF NOT EXISTS connector_workspaces (
     client_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     workspace_ids TEXT,
+    workspace_notes TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (user_id, client_id)
 );
 CREATE TABLE IF NOT EXISTS account_peer_keys (
@@ -240,8 +241,11 @@ def ensure_multitenant_schema(conn: sqlite3.Connection) -> None:
     under the ``default`` tenant / instance / private area.
     """
     conn.executescript(_MULTITENANT_TABLES)
-    if "workspace_ids" not in _table_columns(conn, "connector_workspaces"):
+    connector_columns = _table_columns(conn, "connector_workspaces")
+    if "workspace_ids" not in connector_columns:
         conn.execute("ALTER TABLE connector_workspaces ADD COLUMN workspace_ids TEXT")
+    if "workspace_notes" not in connector_columns:
+        conn.execute("ALTER TABLE connector_workspaces ADD COLUMN workspace_notes TEXT NOT NULL DEFAULT '{}'")
     if "purpose" not in _table_columns(conn, "peer_login_requests"):
         conn.execute("ALTER TABLE peer_login_requests ADD COLUMN purpose TEXT NOT NULL DEFAULT 'enrollment'")
     existing = _table_columns(conn, "memories")

@@ -3,18 +3,57 @@
 {% block title %}Conectores{% endblock %}
 {% block breadcrumb %}Conectores{% endblock %}
 {% block content %}
-<h1 class="page-title">Acesso a workspaces</h1>
+<h1 class="page-title">Permissões dos conectores</h1>
 <form class="card" id="workspace-form">
     <div class="card-body">
-        <label for="workspace-select">Workspaces de leitura do Eddie</label>
-        <select id="workspace-select" disabled>
-            <option value="">Sem acesso</option>
-            <option value="all-current-workspaces">Todos os workspaces que posso acessar agora</option>
-        </select>
-        <button class="btn" type="submit" disabled>Salvar seleção</button>
+        <div class="form-group">
+            <label class="form-label" for="connector-select">Conector</label>
+            <select class="form-select" id="connector-select" required></select>
+        </div>
+        <div class="form-group">
+            <label class="form-label" for="workspace-select">Workspace</label>
+            <select class="form-select" id="workspace-select" required>
+                <option value="">Selecione um workspace</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label class="form-label" for="permission-email">E-mail da conta Datano</label>
+            <input class="form-input" id="permission-email" type="email" required maxlength="254" autocomplete="email">
+        </div>
+        <div class="form-group">
+            <label class="form-label" for="permission-note">Nota (opcional)</label>
+            <input class="form-input" id="permission-note" maxlength="500">
+        </div>
+        <button class="btn" type="submit" disabled>Salvar permissão</button>
         <p id="workspace-status" role="status"></p>
     </div>
 </form>
+<section class="card" aria-labelledby="permissions-heading">
+    <div class="card-body">
+        <h2 id="permissions-heading">Permissões cadastradas</h2>
+        <label for="permission-filter">Filtrar permissões</label>
+        <input class="form-input" type="search" id="permission-filter"
+               placeholder="Conector, workspace ou e-mail">
+        <p id="permission-count" role="status"></p>
+        <div style="overflow-x: auto">
+            <table class="animus-table">
+                <thead>
+                    <tr>
+                        <th scope="col">Conector</th>
+                        <th scope="col">Conta</th>
+                        <th scope="col">Workspace</th>
+                        <th scope="col">Nota</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Ações</th>
+                    </tr>
+                </thead>
+                <tbody id="permissions-body"></tbody>
+            </table>
+        </div>
+    </div>
+</section>
+<details class="card">
+<summary class="card-body">Cadastro de usuários e atribuição de peers</summary>
 <form class="card" id="user-form">
     <div class="card-body">
         <label for="entra-user">ID de objeto do usuário no Entra</label>
@@ -33,14 +72,22 @@
         <p id="peer-account-status" role="status"></p>
     </div>
 </form>
+</details>
 <script>
 const workspaceForm = document.getElementById('workspace-form');
 const userForm = document.getElementById('user-form');
 const workspaceSelect = document.getElementById('workspace-select');
+const connectorSelect = document.getElementById('connector-select');
+const permissionEmail = document.getElementById('permission-email');
+const permissionNote = document.getElementById('permission-note');
+const permissionFilter = document.getElementById('permission-filter');
+const permissionsBody = document.getElementById('permissions-body');
 const workspaceStatus = document.getElementById('workspace-status');
 const userStatus = document.getElementById('user-status');
 const peerUser = document.getElementById('peer-user');
-const workspaceUrl = '/admin/api/connectors/workspaces';
+const workspaceUrl = '/admin/api/connectors/permissions';
+const savePermission = workspaceForm.querySelector('button');
+let permissions = [];
 
 async function callApi(url, method = 'GET', data) {
     const response = await fetch(url, {
@@ -55,28 +102,103 @@ async function callApi(url, method = 'GET', data) {
     return result;
 }
 
-callApi(workspaceUrl).then(result => {
+function renderPermissions() {
+    const query = permissionFilter.value.trim().toLocaleLowerCase();
+    const visible = permissions.filter(item => (
+        [item.connector, item.workspace, item.email, item.name, item.note]
+            .some(value => value.toLocaleLowerCase().includes(query))
+    ));
+    permissionsBody.replaceChildren();
+    document.getElementById('permission-count').textContent = visible.length
+        ? `${visible.length} de ${permissions.length} permissões`
+        : 'Nenhuma permissão encontrada.';
+    for (const item of visible) {
+        const row = permissionsBody.insertRow();
+        for (const value of [
+            item.connector, item.email || item.name || 'Conta indisponível', item.workspace,
+            item.note || '—', item.active ? 'Ativa' : 'Sem acesso efetivo'
+        ]) {
+            row.insertCell().textContent = value;
+        }
+        const actions = row.insertCell();
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.className = 'btn btn-sm';
+        edit.textContent = 'Editar nota';
+        edit.hidden = !item.active || !item.email
+            || !Array.from(workspaceSelect.options).some(option => option.value === item.workspace_id);
+        edit.addEventListener('click', () => {
+            connectorSelect.value = item.client_id;
+            workspaceSelect.value = item.workspace_id;
+            permissionEmail.value = item.email;
+            permissionNote.value = item.note;
+            permissionNote.focus();
+        });
+        const revoke = document.createElement('button');
+        revoke.type = 'button';
+        revoke.className = 'btn btn-sm';
+        revoke.textContent = 'Revogar';
+        revoke.setAttribute('aria-label', `Revogar ${item.connector} em ${item.workspace} para ${item.email || item.name}`);
+        revoke.addEventListener('click', async () => {
+            if (!window.confirm(`Revogar o acesso de ${item.connector} ao workspace ${item.workspace} para esta conta?`)) return;
+            revoke.disabled = true;
+            try {
+                await callApi(workspaceUrl, 'DELETE', {
+                    user_id: item.user_id, client_id: item.client_id, workspace_id: item.workspace_id
+                });
+                await refreshPermissions();
+                workspaceStatus.textContent = 'Permissão revogada.';
+            } catch (error) {
+                workspaceStatus.textContent = error.message;
+                revoke.disabled = false;
+            }
+        });
+        actions.append(edit, revoke);
+    }
+}
+
+async function refreshPermissions() {
+    const result = await callApi(workspaceUrl);
+    const selectedConnector = connectorSelect.value;
+    const selectedWorkspace = workspaceSelect.value;
+    connectorSelect.replaceChildren(...result.connectors.map(item => new Option(item.name, item.id)));
+    workspaceSelect.replaceChildren(
+        new Option('Selecione um workspace', ''),
+        new Option('Todos os workspaces da minha conta agora', 'all-current-workspaces')
+    );
     for (const workspace of result.workspaces) {
         workspaceSelect.add(new Option(workspace.name, workspace.id));
     }
-    workspaceSelect.value = result.all_workspaces ? 'all-current-workspaces' : result.selected_workspace_id || '';
-    workspaceSelect.disabled = false;
-    workspaceForm.querySelector('button').disabled = false;
-}).catch(error => {
+    if (selectedConnector) connectorSelect.value = selectedConnector;
+    workspaceSelect.value = selectedWorkspace;
+    if (!permissionEmail.value) permissionEmail.value = result.email;
+    savePermission.disabled = result.connectors.length === 0;
+    permissions = result.permissions;
+    renderPermissions();
+    if (!result.connectors.length) workspaceStatus.textContent = 'Nenhum conector está configurado.';
+}
+
+permissionFilter.addEventListener('input', renderPermissions);
+refreshPermissions().catch(error => {
     workspaceStatus.textContent = error.message;
 });
 
 workspaceForm.addEventListener('submit', async event => {
     event.preventDefault();
+    savePermission.disabled = true;
     try {
-        const all = workspaceSelect.value === 'all-current-workspaces';
-        const selection = await callApi(workspaceUrl, 'PUT', {
-            workspace_id: all ? null : workspaceSelect.value || null, all_workspaces: all
+        await callApi(workspaceUrl, 'POST', {
+            client_id: connectorSelect.value,
+            workspace_id: workspaceSelect.value,
+            email: permissionEmail.value,
+            note: permissionNote.value
         });
-        workspaceStatus.textContent = selection.selected_workspace_id || selection.all_workspaces
-            ? 'Acesso de leitura salvo.' : 'Acesso revogado.';
+        permissionNote.value = '';
+        await refreshPermissions();
+        workspaceStatus.textContent = 'Permissão salva.';
     } catch (error) {
         workspaceStatus.textContent = error.message;
+        savePermission.disabled = false;
     }
 });
 

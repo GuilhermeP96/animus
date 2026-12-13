@@ -43,6 +43,22 @@ WebSocket `PULL`/`QUERY`) always pass the scope resolved by
 empty list reads nothing; `None` means "legacy local database, no
 scoping" and is only used on peers.
 
+### Proposed work environments
+
+A work environment is a named root for peers under a selected account.
+Copying settings from an existing peer would copy its routing parameters and
+canonical workspace IDs into the new environment. Credentials, memberships,
+memory records and sync cursors remain tied to their original owners.
+
+Several environments may reference the same workspace ID. Keep the peer's
+effective access as the intersection of the workspace memberships of its
+account and the workspaces selected for its environment. Apply this rule to
+reads and writes. Before routing writes, resolve each source workspace to
+the explicit target and require editor access there. Keep unmatched local
+records pending so an environment change cannot publish another workspace's
+backlog or mark it as synced. Existing peers derive their scope from their
+account until an environment is explicitly assigned.
+
 ## Sharing by link (reference, no duplication)
 
 `create_link` returns `(token, link_id)`; only the token hash is
@@ -107,16 +123,21 @@ scope `Animus.Workspace.Read` on the Hub application and use version 2.0
 access tokens. Configure the consumer with the tenant-specific Entra
 authorization/token endpoints and the callback URI supplied by Muse.
 
-After signing in as the owner, open `/admin/connectors` and select one
-workspace or explicitly approve all workspaces the owner can access at
-that time. The connector calls `POST /api/connectors/search` with a
+After signing in as the owner, open `/admin/connectors`, select Muse or Dot
+and the workspace, and enter the account email and an optional note. The table
+lists existing permissions and allows per-workspace revocation. Granting one
+workspace preserves the other grants. The owner can explicitly add all their
+current workspaces in one operation. The connector calls
+`POST /api/connectors/search` with a
 delegated Bearer access token and a JSON body containing `query` and
 an optional `limit` (1–20). The Hub rechecks active membership on each
 call and intersects the approved workspace IDs with the current grants.
-Workspaces created after the approval require a new approval. The client cannot supply a
-workspace selector in the search request. Selecting **Sem acesso**
-revokes the stored grant. A newly registered Entra user receives no
-workspace grants automatically.
+Workspaces created after the approval require a new approval. The client cannot
+supply a workspace selector in the search request. A recipient must already
+have access to the workspace in Animus. For other accounts, the Hub resolves
+the address by exact mail or sign-in name in Microsoft Graph and checks the
+active Entra object. The Hub app needs an existing Graph application permission
+for this lookup, such as `User.Read.All`.
 
 Search returns matching excerpts with memory IDs and workspace names.
 `POST /api/connectors/fetch` reads the original text by `id`, requires the

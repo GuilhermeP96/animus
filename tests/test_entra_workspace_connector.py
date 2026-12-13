@@ -289,6 +289,65 @@ def test_connector_returns_matching_excerpt_and_contiguous_original_text(provisi
     assert client.post(fetch, headers=headers, json={"id": doc.id}).status_code == 404
 
 
+def test_admin_manages_each_connector_permission_by_email(
+    provisioned_hub, hub_config, engine, monkeypatch,
+):
+    client, mint = provisioned_hub
+    path = "/admin/api/connectors/permissions"
+    assert client.get(path).status_code == 401
+    assert _login(client, mint).status_code == 302
+    view = client.get(path)
+    assert view.headers["cache-control"] == "private, no-store"
+    workspaces = {row["name"]: row["id"] for row in view.json()["workspaces"]}
+    allowed, other = workspaces["Allowed"], workspaces["Other"]
+    muse, dot = hub_config.entra_connector_client_id, hub_config.entra_dot_client_id
+    assert {row["id"] for row in view.json()["connectors"]} == {muse, dot}
+    assert 'id="permission-email" type="email"' in client.get("/admin/connectors").text
+
+    legacy = "/admin/api/connectors/workspaces"
+    assert client.put(legacy, json={"workspace_id": allowed}).status_code == 200
+    grant = {"client_id": muse, "workspace_id": other, "email": "OWNER@example.test", "note": "Revisão"}
+    assert client.post(path, json=grant, headers={"Origin": "https://other.test"}).status_code == 403
+    assert client.post(path, json=grant).status_code == 200
+    assert client.post(path, json={**grant, "client_id": dot}).status_code == 200
+    assert client.post(path, json={**grant, "note": "Nota atualizada"}).status_code == 200
+    all_workspaces = {**grant, "workspace_id": "all-current-workspaces", "note": ""}
+    assert client.post(path, json=all_workspaces).status_code == 200
+
+    def listed():
+        return {(row["client_id"], row["workspace_id"]): row for row in client.get(path).json()["permissions"]}
+
+    assert set(listed()) == {(muse, allowed), (muse, other), (dot, other)}
+    assert listed()[muse, other]["active"]
+    assert listed()[muse, other]["note"] == "Nota atualizada"
+    revoke = {"client_id": muse, "workspace_id": other, "user_id": DEFAULT_USER_ID}
+    assert client.request("DELETE", path, json=revoke).status_code == 200
+    assert set(listed()) == {(muse, allowed), (dot, other)}
+    token = mint(azp=muse, ver="2.0", scp="Animus.Workspace.Read")
+    search = client.post("/api/connectors/search", json={"query": "needle"},
+                         headers={"Authorization": f"Bearer {token}"})
+    assert [row["workspace"] for row in search.json()["results"]] == ["Allowed"]
+
+    oid = str(uuid4())
+    registered = client.post("/admin/api/entra/users", json={"object_id": oid}).json()["user_id"]
+    monkeypatch.setattr(EntraOIDC, "graph_users_by_email", lambda self, email: [
+        {"id": oid, "mail": email, "accountEnabled": True},
+    ])
+    member_grant = {**grant, "email": "member@example.test"}
+    assert client.post(path, json=member_grant).status_code == 403
+    area = create_area(engine.conn, kind="user_shared", owner_user_id=DEFAULT_USER_ID)
+    shared = create_workspace(engine.conn, area_id=area, name="Shared", owner_user_id=DEFAULT_USER_ID)
+    add_member(engine.conn, workspace_id=shared, user_id=registered)
+    assert client.post(path, json={**member_grant, "workspace_id": shared}).status_code == 200
+    permission = listed()[muse, shared]
+    assert permission["email"] == "member@example.test"
+    assert permission["note"] == "Revisão"
+    remove_member(engine.conn, workspace_id=shared, user_id=registered)
+    assert not listed()[muse, shared]["active"]
+    assert _login(client, mint, oid=oid, preferred_username="member@example.test").status_code == 302
+    assert client.get(path).status_code == 401
+
+
 def test_dot_mcp_has_only_read_tools_and_requires_its_own_delegation(provisioned_hub, hub_config, engine):
     client, mint = provisioned_hub
     assert _login(client, mint).status_code == 302

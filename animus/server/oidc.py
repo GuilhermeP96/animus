@@ -143,6 +143,13 @@ class EntraOIDC:
             "redirect_uri": self.redirect_uri,
             "code_verifier": code_verifier,
         }
+        data.update(self._client_auth(endpoint))
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(endpoint, data=data)
+            resp.raise_for_status()
+            return resp.json()
+
+    def _client_auth(self, endpoint: str) -> dict[str, str]:
         if self.certificate_file and self.private_key_file:
             cert = x509.load_pem_x509_certificate(self.certificate_file.read_bytes())
             now = int(time.time())
@@ -152,14 +159,11 @@ class EntraOIDC:
                 self.private_key_file.read_bytes(),
                 algorithm="PS256", headers={"x5t#S256": _b64url(cert.fingerprint(hashes.SHA256()))},
             )
-            data["client_assertion"] = assertion
-            data["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
-        else:
-            data["client_secret"] = self.client_secret
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(endpoint, data=data)
-            resp.raise_for_status()
-            return resp.json()
+            return {
+                "client_assertion": assertion,
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            }
+        return {"client_secret": self.client_secret}
 
     def validate_id_token(self, id_token: str) -> dict:
         """Validate signature (RS256, tenant JWKS), issuer and audience.
@@ -231,17 +235,36 @@ class EntraOIDC:
     # ── Service: Graph group membership ──
 
     def client_credentials_token(self, scope: str = "https://graph.microsoft.com/.default") -> str:
-        doc = self._discovery_doc()
+        endpoint = self._discovery_doc()["token_endpoint"]
         data = {
             "client_id": self.client_id,
-            "client_secret": self.client_secret,
             "grant_type": "client_credentials",
             "scope": scope,
+            **self._client_auth(endpoint),
         }
         with httpx.Client(timeout=10.0) as client:
-            resp = client.post(doc["token_endpoint"], data=data)
+            resp = client.post(endpoint, data=data)
             resp.raise_for_status()
             return resp.json()["access_token"]
+
+    def graph_users_by_email(self, email: str) -> list[dict]:
+        """Resolve an exact mail address or sign-in name in this tenant."""
+        value = email.replace("'", "''")
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(
+                f"https://{GRAPH_HOST}/v1.0/users",
+                headers={"Authorization": f"Bearer {self.client_credentials_token()}"},
+                params={
+                    "$filter": f"mail eq '{value}' or userPrincipalName eq '{value}'",
+                    "$select": "id,mail,userPrincipalName,accountEnabled",
+                    "$top": "2",
+                },
+            )
+            response.raise_for_status()
+            page = response.json()
+            if page.get("@odata.nextLink"):
+                raise OIDCError("Ambiguous Entra user")
+            return page["value"]
 
     def graph_member_of(self, access_token: str, user_id: str) -> list[dict]:
         """Groups a user belongs to. Handles group overage: when a token
